@@ -51,6 +51,13 @@ AXIS_PRIORS = {
 #        (正好压线), cp1/cp3 在场内 11~17m, 全部在 40m 判定半径内;
 #        打卡点环形状变了护栏(_checkpoints_near)会兜回旧路径。
 STADIUM_PRIORS = {
+    # 1873 第二运动场的 4 个打卡点落在两段直道上(不是四个角), 围着点位环铺环会比
+    # 跑道大且偏 —— 2026-11-29 起用户连续几天在校方记录页看到轨迹压在文化广场/
+    # 教学楼外面。这组参数是 2026-12-01 按高德底图上这块场地的塑胶跑道拟合的:
+    # 中心 29.825555,106.427561 / 方位 162.5° / 直道半长 33.0m / 弯道半径 41.0m
+    # (单圈 390m); 四个打卡点离这条中心线 -4.9 ~ +4.5m, 判定半径 40m 绰绰有余。
+    '1873': {'center': (29.825555, 106.427561), 'axis_deg': 162.5,
+             'half_s': 33.0, 'radius': 41.0, 'source': 'basemap_trace'},
     '1874': {'center': (29.823633, 106.430909), 'axis_deg': 42.3,
              'half_s': 42.2, 'radius': 36.8, 'source': 'user_survey'},
     '1875': {'center': (29.816262, 106.421014), 'axis_deg': 15.5,
@@ -63,6 +70,15 @@ def axis_prior(zone_id):
     key = str(zone_id or '').strip()
     return AXIS_PRIORS.get(key)
 
+
+def stadium_prior(zone_id):
+    """已知跑区拟合出来的跑道中心线参数; 没有模型返回 None。
+
+    有模型就该沿它跑 —— 模板/点位环都是「围着打卡点猜」, 猜出来的圈长与真实跑道
+    没有关系; 只有这块场地本身量过, 才知道跑道在哪。
+    """
+    key = str(zone_id or '').strip()
+    return STADIUM_PRIORS.get(key)
 
 
 def _points(points):
@@ -611,7 +627,7 @@ def route_points(points, lane_m=0.0, direction='auto', start_deg=None,
     clat, clng = _centroid(ring)
     xy = [enu_of(p[0], p[1], clat, clng) for p in ring]
     # 有拟合跑道且每个打卡点都在判定半径内 → 直接沿真跑道跑
-    prior = STADIUM_PRIORS.get(str(zone_id or '').strip())
+    prior = stadium_prior(zone_id)
     if prior is not None:
         line = stadium_line(prior, lane_m=lane, spacing_m=spacing_m,
                             direction=use_dir, start_deg=start_deg)

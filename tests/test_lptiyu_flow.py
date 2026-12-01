@@ -14,6 +14,23 @@ from lptiyu.client import ApiClient, ApiError
 from lptiyu.tracks import TemplateShift
 
 
+UNKNOWN_ZONE_POINTS = [
+    {'id': 1, 'jingwei': '29.8237,106.4302'},
+    {'id': 2, 'jingwei': '29.8245,106.4315'},
+    {'id': 3, 'jingwei': '29.8231,106.4318'},
+    {'id': 4, 'jingwei': '29.8223,106.4305'},
+]
+
+
+def unknown_zone_before_run():
+    """一块没有实测跑道模型的跑区: 模板引擎仍然是这里的生成路径。"""
+    return {
+        'run_zone_id': 9999, 'run_zone_name': '测试跑区(无先验)', 'term_id': 13103,
+        'run_line_info': {'point_list': list(UNKNOWN_ZONE_POINTS)},
+        'time_rule_arr': [{'min_distance': 2.0, 'max_distance': 10.0}],
+    }
+
+
 def track_winding(track):
     """轨迹绕质心的累计转角(弧度): 正=逆时针, 负=顺时针。独立实现, 不复用引擎。"""
     clat = sum(p['a'] for p in track) / len(track)
@@ -795,7 +812,7 @@ class TemplateScaleTests(unittest.TestCase):
 
     def test_generate_reports_both_scales(self):
         slot = FakeSlot()
-        slot.client = FakeClient({})
+        slot.client = FakeClient({'before_run': unknown_zone_before_run()})
         flow = make_flow(slot, policy={'dist_lo': 2.9, 'dist_hi': 3.1})
         # 本测试只关心双尺度上报; 贴点放到判定半径40m, 免得随机距离缩放耗尽重试落到 ring
         flow.zone_profile = {'direction': 'ccw', 'lane_m': 4.0, 'anchor_m': 40.0}
@@ -847,7 +864,7 @@ class TemplateDirectionTests(unittest.TestCase):
 
     def test_flow_honours_zone_direction_with_template_engine(self):
         slot = FakeSlot()
-        slot.client = FakeClient({})
+        slot.client = FakeClient({'before_run': unknown_zone_before_run()})
         flow = make_flow(slot, policy={'dist_lo': 2.9, 'dist_hi': 3.1},
                          template_path=self.template_path,
                          zone_tuning={'direction': 'cw'})
@@ -855,6 +872,55 @@ class TemplateDirectionTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertLess(track_winding(out['track']), 0,
                         '跑区特调的方向必须真的落到模板引擎生成的轨迹上')
+
+
+class MeasuredTrackTests(unittest.TestCase):
+    """有实测跑道模型的跑区不套模板: 直接沿拟合出来的跑道中心线生成。
+
+    模板是「把一整段真人轨迹按目标里程整体缩放」, 单圈长度 = 目标里程/模板圈数,
+    会随目标里程漂 —— 第二运动场因此连续几天画出比操场大一圈的轨迹(2026-11-29 起)。
+    已知跑道就不该再让模板去猜。
+    """
+
+    SECOND_FIELD = [
+        {'id': 22641, 'jingwei': '29.825441,106.428002'},
+        {'id': 22642, 'jingwei': '29.825990,106.427020'},
+        {'id': 24284, 'jingwei': '29.825930,106.427876'},
+        {'id': 24285, 'jingwei': '29.825292,106.427264'},
+    ]
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.template_path = make_template(Path(self._tmp.name))
+
+    def test_a_zone_with_a_measured_track_does_not_use_the_template(self):
+        slot = FakeSlot()
+        slot.client = FakeClient({'before_run': {
+            'run_zone_id': 1873, 'run_zone_name': '西南大学第二运动场跑区',
+            'term_id': 13103,
+            'run_line_info': {'point_list': list(self.SECOND_FIELD)},
+            'time_rule_arr': [{'min_distance': 2.0, 'max_distance': 10.0}]}})
+        flow = make_flow(slot, policy={'dist_lo': 2.9, 'dist_hi': 3.1},
+                         template_path=self.template_path, zone_tuning={})
+        out, code = flow.run(submit=False)
+        self.assertEqual(code, 0)
+        self.assertNotIn('scale_xy', out['meta'], '有实测跑道时不该再走模板映射')
+        self.assertIn('time_scale', out['meta'], '应该由环引擎沿实测中心线生成')
+        # 1873 拟合出来是一圈 390m 的场地: 长轴 2*(33+41)=148m、短轴 2*41=82m。
+        clat = sum(p['a'] for p in out['track']) / len(out['track'])
+        clng = sum(p['o'] for p in out['track']) / len(out['track'])
+        theta = math.radians(162.5)
+        us, vs = [], []
+        for point in out['track']:
+            x = (point['o'] - clng) * 111320.0 * math.cos(math.radians(clat))
+            y = (point['a'] - clat) * 110570.0
+            us.append(x * math.sin(theta) + y * math.cos(theta))
+            vs.append(x * math.cos(theta) - y * math.sin(theta))
+        self.assertAlmostEqual(max(us) - min(us), 148.0, delta=25.0,
+                               msg='轨迹长轴应贴着第二运动场的真实跑道')
+        self.assertAlmostEqual(max(vs) - min(vs), 82.0, delta=25.0,
+                               msg='轨迹短轴应贴着第二运动场的真实跑道')
 
 
 class PaceTextTests(unittest.TestCase):

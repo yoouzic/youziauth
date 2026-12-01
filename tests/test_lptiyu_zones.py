@@ -375,6 +375,51 @@ class FirstFieldPriorTests(unittest.TestCase):
         self.assertGreater(len(route), 60, '形状对不上就该放弃拟合线, 回到打卡点环')
 
 
+class SecondFieldPriorTests(unittest.TestCase):
+    """1873 第二运动场: 4 个打卡点落在两段直道上(不是四个角), 围着点位环铺环会
+    画到跑道外面 —— 2026-11-29 起用户在校方记录页看到的正是这种「压在文化广场/
+    教学楼上的轨迹」。按高德底图拟合出中心线后, 轨迹必须贴着这条 390m 的跑道。
+    """
+
+    POINTS = [(29.825441, 106.428002), (29.825990, 106.427020),
+              (29.825930, 106.427876), (29.825292, 106.427264)]
+
+    def route(self):
+        prof = zones.profile(self.POINTS, zone_id='1873')
+        return zones.route_points(self.POINTS, lane_m=prof['lane_m'],
+                                  direction=prof['direction'],
+                                  start_deg=prof['start_deg'],
+                                  rnd=random.Random(7), zone_id='1873')
+
+    def test_the_route_follows_the_track_traced_from_the_basemap(self):
+        route = self.route()
+        clat = sum(p[0] for p in route) / len(route)
+        clng = sum(p[1] for p in route) / len(route)
+        rxy = [((p[1] - clng) * 111320 * math.cos(math.radians(clat)),
+                (p[0] - clat) * 110570) for p in route]
+        lap = sum(math.dist(rxy[i], rxy[i + 1]) for i in range(len(rxy) - 1))
+        self.assertAlmostEqual(lap, 390.0, delta=20.0, msg=f'单圈 {lap:.0f}m 应接近 390m')
+        theta = math.radians(162.5)
+        us = [x * math.sin(theta) + y * math.cos(theta) for x, y in rxy]
+        vs = [x * math.cos(theta) - y * math.sin(theta) for x, y in rxy]
+        self.assertAlmostEqual(max(us) - min(us), 148.0, delta=15.0,
+                               msg='长轴 2*(33+41)=148m')
+        self.assertAlmostEqual(max(vs) - min(vs), 82.0, delta=12.0,
+                               msg='短轴 2*41=82m')
+
+    def test_every_checkpoint_sits_on_that_track(self):
+        route = self.route()
+        clat = sum(p[0] for p in self.POINTS) / len(self.POINTS)
+        clng = sum(p[1] for p in self.POINTS) / len(self.POINTS)
+        rxy = [((p[1] - clng) * 111320 * math.cos(math.radians(clat)),
+                (p[0] - clat) * 110570) for p in route]
+        for lat, lng in self.POINTS:
+            px = (lng - clng) * 111320 * math.cos(math.radians(clat))
+            py = (lat - clat) * 110570
+            nearest = min(math.hypot(x - px, y - py) for x, y in rxy)
+            self.assertLess(nearest, 15.0, f'打卡点离拟合跑道 {nearest:.1f}m, 偏差过大')
+
+
 class RoundedLoopTests(unittest.TestCase):
     """菱形点位(边长接近)不能走半圆弯兜底: 那样两个打卡点会漏掉。"""
 

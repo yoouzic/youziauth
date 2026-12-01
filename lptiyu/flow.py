@@ -25,6 +25,7 @@ import time
 from . import spec
 from . import tracks as TRK
 from . import upfile as UP
+from . import zones as zone_geom
 from .cipher import seal
 from .client import ApiClient, ApiError
 from .spec import R_AUTOCORRECT, R_NEGATIVE_HINTS
@@ -352,6 +353,13 @@ class DailyFlow:
                            or self.policy.get("anchor_max_m",
                                               spec.CHECKIN_RADIUS_M))
         self._report(2, '正在生成跑步轨迹…')
+        if style == "template" and zone_geom.stadium_prior(rule.get("zone")) is not None:
+            # 有实测跑道中心线的跑区不再套模板。模板是「把一整段真人轨迹拉到打卡点
+            # 环上, 再按目标里程整体缩放」: 单圈长度会变成 目标里程/模板圈数, 与真实
+            # 跑道无关(第二运动场目标 2.6km、模板 5 圈 → 每圈 520m, 真跑道 390m,
+            # 画出来比操场大一圈)。已知跑道就沿实测中心线跑。
+            self.log("[4] 已知跑道中心线 → 直接沿实测跑道生成, 不套模板")
+            style = "ring"
         if style == "template":
             try:
                 for attempt in range(10):
