@@ -6,6 +6,7 @@ import math
 import random
 import unittest
 
+from lptiyu import tracks as TRK
 from lptiyu import zones
 from lptiyu.tracks import enu_of, geo_of
 
@@ -224,6 +225,12 @@ class AxisTests(unittest.TestCase):
         self.assertEqual(prof['long_axis_deg'], 16.9)
         self.assertEqual(prof['start_deg'], 16.9, '默认从长轴方向起步')
 
+    def test_summary_reads_the_measured_axis_of_a_known_zone(self):
+        # 界面上的「跑区摘要」以前不传 zone_id, 1873 会显示 PCA 的 111.9°(对角线)
+        text = zones.summary(rect(120, 60, angle_deg=111.9), zone_id='1873')
+        self.assertEqual(text['axis_deg'], 160.1)
+        self.assertEqual(text['axis_source'], 'prior')
+
     def test_the_route_follows_the_axis_of_a_rotated_field(self):
         # 1873 实测 160.1°: 生成的环长轴也该在这条线上, 而不是 PCA 的对角线
         points = rect(220, 140, angle_deg=-160.1)   # 数学角 -160.1° = 方位 160.1°
@@ -365,6 +372,18 @@ class FirstFieldPriorTests(unittest.TestCase):
             py = (lat - clat) * 110570
             nearest = min(math.hypot(x - px, y - py) for x, y in rxy)
             self.assertLess(nearest, 25.0, f'打卡点离拟合跑道 {nearest:.1f}m, 超出判定半径')
+
+    def test_five_checkpoints_keep_the_route_on_the_measured_line(self):
+        # 2026-12-01 第一运动场多出第 5 个打卡点(西南弯道内侧 18m): 自动车道一旦
+        # 按「点位环外扩 8m」算, 轨迹就顶到跑道外面, 5 个打卡点全部判不到。
+        points = self.POINTS + [(29.823298, 106.430432)]
+        prof = zones.profile(points, zone_id='1874')
+        self.assertEqual(prof['lane_m'], 0.0, '有实测中心线就该沿中心线, 不能再外扩')
+        anchors = [(p[0], p[1], str(i)) for i, p in enumerate(points)]
+        track, crossings, _used, _dist = TRK.ring_track(
+            anchors, 2500, random.Random(7), profile=prof)
+        self.assertEqual(sorted(crossings), ['0', '1', '2', '3', '4'],
+                         '外扩的那版会漏掉弯道内侧的打卡点')
 
     def test_off_shape_points_fall_back_to_the_checkpoint_loop(self):
         # flow 测试里的合成点位铺得比真场地大得多, 护栏必须兜回打卡点环

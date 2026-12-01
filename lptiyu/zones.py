@@ -755,12 +755,19 @@ def profile(points, tuning=None, zone_id=None):
     if not start_deg:
         start_deg = geom['long_axis_deg']
     lane = _coerce_lane(tuning.get('lane_m'), geom['width_m'])
-    if not float(tuning.get('lane_m') or 0.0) and geom['count'] == 4:
-        pts = _points(points)
-        clat, clng = _centroid(pts)
-        if _track_loop([enu_of(lat, lng, clat, clng) for lat, lng in pts],
-                       axis_deg=geom['long_axis_deg']) is not None:
-            lane = 0.0                # 打卡点已在跑进线上: 不再自动外扩车道
+    if not float(tuning.get('lane_m') or 0.0):
+        if stadium_prior(zone_id) is not None:
+            # 有实测跑道中心线的跑区: 轨迹就压在中心线上。自动车道是给「只知道点位
+            # 不知道跑道」的跑区用的, 这里再外扩就把轨迹顶出跑道 —— 第一运动场
+            # 2026-12-01 加了第 5 个打卡点后触发过: 车道 8m, 轨迹跑到跑道外, 连
+            # 打卡判定都过不了。
+            lane = 0.0
+        elif geom['count'] == 4:
+            pts = _points(points)
+            clat, clng = _centroid(pts)
+            if _track_loop([enu_of(lat, lng, clat, clng) for lat, lng in pts],
+                           axis_deg=geom['long_axis_deg']) is not None:
+                lane = 0.0            # 打卡点已在跑进线上: 不再自动外扩车道
     return {
         'zone_id': str(zone_id or ''),
         'axis_source': geom['axis_source'],
@@ -779,9 +786,9 @@ def profile(points, tuning=None, zone_id=None):
     }
 
 
-def summary(points, tuning=None):
+def summary(points, tuning=None, zone_id=None):
     """给界面看的一句话几何 + 特调结果(不含任何坐标)。"""
-    prof = profile(points, tuning)
+    prof = profile(points, tuning, zone_id=zone_id)
     headings = {0: '南北', 90: '东西'}
     axis = min(headings, key=lambda k: abs(prof['long_axis_deg'] - k))
     axis_text = headings[axis] if abs(prof['long_axis_deg'] - axis) <= 22.5 \

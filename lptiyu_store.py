@@ -690,8 +690,11 @@ class Store:
 
         entry = self.zones().get(str(zone_id or '')) or {}
         tuning = zone_geom.normalize_tuning(entry.get('tuning'))
-        # 用户没手填朝向时, 用本机历史轨迹学出来的那条补上
-        if not tuning.get('axis_deg'):
+        # 用户没手填朝向时, 用本机历史轨迹学出来的那条补上 —— 但只在没有实测先验的
+        # 跑区。学到的朝向来自「一次跑步经过的 4~5 个打卡点」, 置信度本来就低
+        # (share 0.2~0.4): 让它盖掉实测值会把跑道转歪(1873 学会 133°, 实测 160°;
+        # 1874 学会 52.7°, 实测 42.3°)。有实测长轴的跑区一律用实测值。
+        if not tuning.get('axis_deg') and zone_geom.axis_prior(zone_id) is None:
             learned = entry.get('axis_learned') or {}
             try:
                 tuning['axis_deg'] = round(float(learned.get('deg') or 0.0) % 180.0, 1)
@@ -721,7 +724,8 @@ class Store:
                  if isinstance(p, dict) and 'lat' in p and 'lng' in p]
         if len(pairs) < 3:
             return None
-        summary = zone_geom.summary(pairs, entry.get('tuning'))
+        summary = zone_geom.summary(pairs, entry.get('tuning'),
+                                    zone_id=str(zone_id or ''))
         summary['name'] = entry.get('name', '')
         summary['zone_id'] = str(zone_id)
         return summary
