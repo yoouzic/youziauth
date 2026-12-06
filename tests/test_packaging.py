@@ -135,6 +135,15 @@ class PackagingWorkflowTests(unittest.TestCase):
         self.assertIn("--verify-runtime", script)
         self.assertLess(script.index("--verify-runtime"), script.index("generate_wix_files.py"))
 
+    def test_slow_tray_start_is_recorded_and_never_killed(self):
+        # 慢启动不等于启动失败：登录高峰超出预算时只记日志、托盘继续起，启动器继续盯着它。
+        # 以前这里 Kill 掉托盘并返回 1，一次慢启动就变成整次开机没有程序（1.9.39 起改掉）。
+        source = ROOT.joinpath("packaging", "TrayLauncher.cs").read_text(encoding="utf-8")
+
+        self.assertIn("TimeSpan.FromSeconds(120)", source)
+        self.assertIn("readiness timed out", source)
+        self.assertNotIn(".Kill()", source)
+
     def test_wix_source_has_start_menu_shortcut_and_uninstall_metadata(self):
         source = ROOT.joinpath("packaging", "youziauth.wxs").read_text(
             encoding="utf-8"
@@ -226,7 +235,7 @@ internal static class FakeTray {
             File.WriteAllText("fixture-finished", "true");
             return 7;
         }
-        Thread.Sleep(15000);
+        Thread.Sleep(6000);
         return 2;
     }
 }
@@ -281,7 +290,7 @@ internal static class FakeTray {
         self.assertEqual(self._launch_tray("early").wait(timeout=8), 1)
         self.assertIn("exited before readiness", self.failure_log.read_text(encoding="utf-8"))
 
-    def test_hung_tray_times_out_and_only_its_child_is_stopped(self):
+    def test_hung_tray_times_out_without_killing_it_and_stays_supervised(self):
         unrelated = self._start("youziauth.exe", "--unrelated")
         launcher = self._launch_tray("hang")
         pid_file = self.install_dir / "fixture.pid"
@@ -302,10 +311,17 @@ internal static class FakeTray {
         handle = kernel32.OpenProcess(0x00100000, False, int(pid))
         self.assertTrue(handle)
         try:
-            self.assertEqual(launcher.wait(timeout=8), 1)
-            self.assertEqual(kernel32.WaitForSingleObject(handle, 0), 0)
+            # 3 s 预算已经过去：慢托盘必须活着，启动器也必须还盯着它。
+            time.sleep(4.0)
+            self.assertIsNone(launcher.poll())
+            self.assertEqual(kernel32.WaitForSingleObject(handle, 0), 0x00000102)  # WAIT_TIMEOUT = alive
             self.assertIsNone(unrelated.poll())
-            self.assertIn("readiness timed out", self.failure_log.read_text(encoding="utf-8"))
+            log = self.failure_log.read_text(encoding="utf-8")
+            self.assertIn("readiness timed out", log)
+            self.assertIn("keeps starting", log)
+            # 仍然是看门狗：托盘自己的退出码照旧交给任务计划程序。
+            self.assertEqual(launcher.wait(timeout=15), 2)
+            self.assertEqual(kernel32.WaitForSingleObject(handle, 0), 0)
         finally:
             kernel32.CloseHandle(handle)
 

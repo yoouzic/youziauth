@@ -10,7 +10,12 @@ using System.Threading;
 internal static class TrayLauncher
 {
     private const string ReadyEventPrefix = @"Local\youziauth-tray-ready-";
-    private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(30);
+    // A logon start is not an idle-machine start: WebView2 cold-starts, the antivirus
+    // scans the freshly installed payload and every other startup app competes for the
+    // disk, so readiness regularly needs well over 30 s (2026-12-06 21:27: the 30 s
+    // budget expired and the whole session had no app). This is a watchdog budget for
+    // the record, not a deadline for killing the tray.
+    private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(120);
 
     public static int Main(string[] args)
     {
@@ -135,33 +140,17 @@ internal static class TrayLauncher
             {
                 if (ready.WaitOne(0))
                     return;
-                StopUnreadyTray(tray);
-                throw new TimeoutException("Tray readiness timed out.");
+                // Slow is not failed. Killing the tray here turned one slow logon start
+                // into a whole session without the app (2026-12-06 21:27). Record the
+                // fact, leave the process alone so it can still finish starting, and
+                // keep supervising it: its own exit code still reaches Task Scheduler.
+                LogFailure("Tray readiness timed out after " + (int)timeout.TotalSeconds
+                           + "s; the tray keeps starting.");
+                return;
             }
             if (ready.WaitOne((int)Math.Min(200, remaining.TotalMilliseconds)))
                 return;
         }
-    }
-
-    private static void StopUnreadyTray(Process tray)
-    {
-        try
-        {
-            // Use the Process created above. A manually started tray may be running.
-            tray.Kill();
-        }
-        catch (InvalidOperationException)
-        {
-            if (!tray.HasExited)
-                throw;
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            if (!tray.HasExited)
-                throw;
-        }
-        if (!tray.WaitForExit(5000))
-            throw new TimeoutException("Tray readiness timed out and the child did not exit.");
     }
 
     private static void LogFailure(string reason)
