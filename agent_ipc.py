@@ -134,7 +134,12 @@ def read_snapshot(path: Path) -> RuntimeSnapshot:
     unexpected = set(value) - allowed
     if unexpected:
         raise ValueError(f"unexpected runtime snapshot fields: {sorted(unexpected)}")
-    return RuntimeSnapshot(**value)
+    try:
+        return RuntimeSnapshot(**value)
+    except TypeError as exc:
+        # Missing fields and unhashable states are also malformed input. Both the
+        # agent bootstrap and desktop recover from ValueError when reading a file.
+        raise ValueError("invalid runtime snapshot fields") from exc
 
 
 if os.name == "nt":

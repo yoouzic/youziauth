@@ -51,6 +51,8 @@ ONLINE_HEARTBEAT_SECONDS = 1800
 # An accepted login with no confirmed session backs off to avoid repeatedly
 # submitting credentials while the portal is settling or its queries are failing.
 LOGIN_UNVERIFIED_DELAYS = (60, 120, 300)
+# Keep the desktop's 180s freshness check satisfied during a long retry pause.
+RETRY_HEARTBEAT_SECONDS = 90
 # Five unverified attempts raise an incident after at least 13 minutes
 # (60 + 120 + 300 + 300 seconds, plus request time).
 LOGIN_UNVERIFIED_ESCALATE_AFTER = 5
@@ -559,16 +561,6 @@ class Agent:
 
         if observation.internet_ok:
             self.network_attempt_index = 0
-            self.transient_failures = 0
-            # Working connectivity does not fix rejected saved credentials.
-            # Keep that block until retry/config reload, while reporting the
-            # current usable uplink normally. Temporary blocks can recover here.
-            if not self.login_block_requires_action:
-                self.automatic_login_blocked = False
-                self.login_block_detail = ""
-            self.unverified_logins = 0
-            self.unverified_incident_id = ""
-            self._stalled_logged_at = None
             previous = self.snapshot.state
             return self._run_online_cycle(observation, force_login, previous)
 
@@ -601,17 +593,23 @@ class Agent:
         在那里长得一模一样）。手动重试在两种情况下都要给出可见的答案。
         """
         status = self._verify_session() if not observation.proxy_path_ok else None
+        # 探测域名被放行、门户未答复，都不能证明认证已恢复。等正常浏览或
+        # 门户确认会话后再清理退避状态，否则每轮都会当成第一次失败。
+        if observation.proxy_path_ok or status is campus_auth.AuthStatus.AUTHENTICATED:
+            self.transient_failures = 0
+            self.unverified_logins = 0
+            self.unverified_incident_id = ""
+            self._stalled_logged_at = None
+            # 账号或密码被明确拒绝时，仍需用户手动重试或修改配置。
+            if not self.login_block_requires_action:
+                self.automatic_login_blocked = False
+                self.login_block_detail = ""
+
         if status is campus_auth.AuthStatus.AUTHENTICATED:
             detail = "校园网会话有效"
             detail += "；但代理/VPN 不通（请检查 Clash 节点）"
             return self._publish_online(detail, previous_state)
         if status is campus_auth.AuthStatus.UNAUTHENTICATED:
-            # The probe was answered by something that does not carry authenticated
-            # traffic (a captive-portal whitelist host). Authenticate for real.
-            self.logger.info(
-                "uplink probe passed but the portal reports no campus session; "
-                "authenticating anyway"
-            )
             return self._authenticate(observation, force_login)
         if observation.proxy_path_ok:
             detail = "互联网连接正常，无需重新认证" if force_login else "互联网连接正常"
@@ -687,6 +685,11 @@ class Agent:
             # back by the previous one's heartbeat.
             self._stalled_logged_at = None
 
+        if observation.internet_ok:
+            self.logger.info(
+                "uplink probe passed but the portal reports no campus session; "
+                "authenticating anyway"
+            )
         try:
             attempt = self._authenticate_with_deadline(force_login)
         except AuthDeadlineExceeded as timeout:
@@ -936,11 +939,13 @@ class Agent:
 
     def _publish_update(self, status) -> RuntimeSnapshot:
         """把自动更新状态并进运行时快照，界面经由同一条通道读到它。"""
+        return self._refresh_snapshot(update=status.to_dict())
+
+    def _refresh_snapshot(self, **changes) -> RuntimeSnapshot:
+        """Refresh liveness without replacing the current network result or incident."""
         with self._snapshot_lock:
             self.snapshot = dataclasses.replace(
-                self.snapshot,
-                update=status.to_dict(),
-                updated_at=self._now(),
+                self.snapshot, updated_at=self._now(), **changes,
             )
             try:
                 write_snapshot(self.snapshot_path, self.snapshot)
@@ -1184,12 +1189,20 @@ class Agent:
         等待期间分段更新存活心跳：最长一次等待是 check_interval（可达 1 小时），
         不能让存活哨兵把「正常等待」当成卡死。
         """
-        deadline = time.monotonic() + max(0.0, delay)
+        started = time.monotonic()
+        deadline = started + max(0.0, delay)
+        next_refresh = started + RETRY_HEARTBEAT_SECONDS
         while True:
             self._heartbeat()
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 break
+            # 正常检测间隔由界面直接识别。只有更长的退避需要额外报活，不能
+            # 为了更新时间提前访问门户，或给同一次失败生成新的通知编号。
+            if delay > self.config.check_interval_seconds and now >= next_refresh:
+                self._refresh_snapshot()
+                next_refresh = now + RETRY_HEARTBEAT_SECONDS
             if self._wake_event.wait(min(remaining, max(self.liveness_check_seconds, 1.0))):
                 break
         self._wake_event.clear()

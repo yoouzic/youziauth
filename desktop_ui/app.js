@@ -6,7 +6,7 @@ const interruptPending = new Set();
 const dirty = {network:false, dorm:false, lptiyu:false};
 const revisions = {network:0, dorm:0, lptiyu:0};
 let sourceDirty = false, sourceRevision = 0;
-let api;
+let api, pollTimer=null, hiddenInTray=false, idlePoll=false;
 let mapState = null;
 let mapDrag = null, mapSuppressPick = false, mapNameFor = null, accountNameFor = null, memberNameFor = null;
 let lpMemberShown = null, lpMemberFlip = false;   // 主卡成员标记: 换人时闪一下
@@ -218,9 +218,7 @@ function compactNetworkLog(text){
   return lines.join('\n');
 }
 
-function logText(){
-  const raw = (state && state.logs && state.logs[logType]) || '';
-  // 两份日志都是给人看的：寝室打卡那份是后端写好的中文，校园网那份要在这里换成短句。
+function logText(raw){
   if(logType === 'dorm')return compactDormLog(raw);
   if(logType === 'lptiyu')return compactLptiyuLog(raw);
   return compactNetworkLog(raw);
@@ -294,8 +292,11 @@ function applyLogView(el, text){
   if(logView.unread)showLogJump();
 }
 function renderLogs(){
-  if(!state)return;
-  const text=logText(), el=$('log-output');
+  if($('records').hidden)return;
+  const raw=state?.logs?.[logType];
+  if(typeof raw!=='string'||(raw===logView.raw&&!logView.showNewest))return;
+  const text=logText(raw), el=$('log-output');
+  logView.raw=raw;
   el.hidden=!text.trim();
   $('empty-records').hidden=!!text.trim();
   if(el.hidden){
@@ -305,6 +306,16 @@ function renderLogs(){
     return;
   }
   applyLogView(el,text);
+}
+function openRecords(){
+  logView.showNewest=true;
+  logView.raw=null;
+  clearLogJump();
+  // Do not leave the previous tab's history under a different account or label.
+  $('log-output').hidden=true;
+  $('empty-records').hidden=true;
+  if(state)state.logs={};
+  if(!document.hidden&&!hiddenInTray)return refresh();
 }
 if($('log-output') && typeof $('log-output').addEventListener === 'function'){
   $('log-output').addEventListener('scroll',()=>{
@@ -335,16 +346,28 @@ function navigate() {
   });
   $('page-context').textContent = titles[page];
   // 从别处进「运行记录」时直接落在最新一行：这是这一页最常见的来意，翻旧记录靠往上滚。
-  if(page === 'records') logView.showNewest = true;
+  if(page === 'records')openRecords();
   if(page === 'lptiyu'){
     if(state)renderLptiyu();
   }else termCountKey='';
   window.scrollTo(0,0);
 }
 window.addEventListener('hashchange', navigate);
-window.desktopNavigate = page => { if (page in titles) location.hash = page; };
+window.desktopHidden = () => {hiddenInTray=true;syncPolling();};
+window.desktopNavigate = page => {
+  if(page in titles)location.hash=page;
+  hiddenInTray=false;
+  syncPolling();
+};
 navigate();
-$('date-label').textContent = new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());
+const dateFormatter=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'});
+function updateDate(){
+  const date=dateFormatter.format(new Date());
+  if($('date-label').textContent===date)return false;
+  $('date-label').textContent=date;
+  return true;
+}
+updateDate();
 
 function badge(id, text, tone='') {$(id).textContent=text;$(id).className='badge'+(tone ? ' '+tone : '');}
 function sourceSummary(simulation) {return simulation?'模拟定位':'真实定位（Windows / Wi-Fi）';}
@@ -484,7 +507,7 @@ function render() {
   $('network-status').textContent=n.message;
   $('network-summary').textContent=n.message;
   renderProxyHint(state.proxy);
-  $('checked-label').textContent=n.checked ? '最近检测 · '+n.checked : '尚未执行连接检测';
+  $('checked-label').textContent=n.checked ? (n.startup?'最近同步 · ':'最近检测 · ')+n.checked : '尚未执行连接检测';
   const names={online:'网络已连接',offline:'需要重新连接',checking:'正在检测',stopped:'尚未检测',error:'需要检查设置'};
   $('network-headline').textContent=names[n.state] || '等待检测';
   badge('network-badge',n.state==='online'?'连接正常':n.state==='checking'?'检测中':n.state==='offline'?'未连接':n.state==='error'?'检测异常':'等待检测',n.state==='online'?'success':['offline','error'].includes(n.state)?'warning':'');
@@ -494,10 +517,15 @@ function render() {
   $('dorm-summary').textContent=d.message;
   const tone=d.state==='signed'?'success':['uncertain','error','network_error','location_required','login_required'].includes(d.state)?'warning':'';
   badge('dorm-badge',dormLabel,tone);badge('task-badge',dormLabel,tone);
-  $('monitor-summary').textContent=n.startup?'系统后台服务运行中':n.monitoring?'正在后台检测':'未开启';
+  const waiting=n.startup&&n.agent_health==='waiting', stale=n.startup&&n.agent_health==='stale';
+  const unavailable=stale?'后台服务未响应':waiting?'等待后台服务':'';
+  $('monitor-summary').textContent=unavailable||(n.startup?'系统后台服务运行中':n.monitoring?'正在后台检测':'未开启');
   $('auto-summary').textContent=d.settings.enabled ? d.settings.start+'–'+d.settings.end : '未开启';
-  badge('monitor-badge',n.startup?'系统后台服务':n.monitoring?'运行中':'未开启',n.monitoring?'success':'');
-  $('agent-hint').textContent=n.startup?'由系统后台服务持续运行；停用请取消开机自启动并保存。':'开启前请先保存设置。';
+  badge('monitor-badge',unavailable||(n.startup?'系统后台服务':n.monitoring?'运行中':'未开启'),
+    stale?'warning':!waiting&&n.monitoring?'success':'');
+  $('agent-hint').textContent=stale?'后台状态已过期，请点击「立即检测」重试。'
+    :waiting?'已开启开机自启动，正在等待后台服务同步状态。'
+    :n.startup?'由系统后台服务持续运行；停用请取消开机自启动并保存。':'开启前请先保存设置。';
   $('overview-attention').textContent=n.state!=='online'?'从一次连接检测开始':d.state==='signed'?'今天的安排，已妥当':d.state==='ready'?'别忘了今晚的寝室打卡':'看看今天的寝室安排';
   $('task-title').textContent=d.task?d.task.title:'先看看今天的安排';
   $('task-message').textContent=d.busy?'正在处理，请稍候；学校登录可能需要在浏览器中完成。':d.message;
@@ -635,13 +663,34 @@ function requireUpdateSync(){
   if(pending){notify('其他操作正在处理，请稍后重试。',true);return false;}
   return true;
 }
-async function refresh(){
+async function refresh(automatic=false){
   if(!api)return;
-  if(refreshTask)return refreshTask;
+  if(refreshTask){
+    // A manual refresh can join a poll and still needs the form/scroll state applied.
+    if(!automatic)idlePoll=false;
+    return refreshTask;
+  }
+  idlePoll=automatic;
   const started=epoch;
   refreshTask=(async()=>{
-    try{const next=await api.snapshot();if(started!==epoch)return;state=next;syncedEpoch=started;$('connection-error').hidden=true;render();}
-    catch(error){if(started!==epoch)return;syncedEpoch=-1;$('connection-error').hidden=false;render();}
+    const requestedLog=()=>location.hash==='#records'?logType:null;
+    do{
+      const selected=requestedLog(), timerAtStart=pollTimer;
+      let next;
+      try{next=await api.snapshot(selected);}catch{next=null;}
+      if(started!==epoch)return;
+      // A tab change or window restore overtook the read. Fetch the latest view once.
+      if(selected!==requestedLog()||(pollTimer!==null&&pollTimer!==timerAtStart))continue;
+      if(next){
+        // Bridge payloads are plain JSON. Skip the DOM only for routine, synced polls.
+        if(idlePoll&&syncedEpoch===started&&JSON.stringify(next)===JSON.stringify(state))return;
+        state=next;syncedEpoch=started;$('connection-error').hidden=true;
+      }else{
+        syncedEpoch=-1;$('connection-error').hidden=false;
+      }
+      render();
+      return;
+    }while(!document.hidden&&!hiddenInTray);
   })();
   try{await refreshTask;}finally{refreshTask=null;}
 }
@@ -1401,7 +1450,14 @@ $('lp-member-delete').onclick=()=>{
 };
 $('quit').onclick=()=>confirmAction('退出 youziauth？','退出将停止本程序的后台检测和自动打卡。已启用的系统认证代理仍会运行。',()=>act('quit'));
 $('refresh-records').onclick=async()=>{logView.showNewest=true;await refresh();if($('connection-error').hidden)notify('运行记录已刷新');};
-document.querySelectorAll('[data-log]').forEach(button=>button.onclick=()=>{logType=button.dataset.log;document.querySelectorAll('[data-log]').forEach(b=>{b.classList.toggle('selected',b===button);b.setAttribute('aria-pressed',String(b===button));});logView.showNewest=true;renderLogs();});
+document.querySelectorAll('[data-log]').forEach(button=>button.onclick=()=>{
+  logType=button.dataset.log;
+  document.querySelectorAll('[data-log]').forEach(b=>{
+    b.classList.toggle('selected',b===button);
+    b.setAttribute('aria-pressed',String(b===button));
+  });
+  return openRecords();
+});
 
 /* Simulation map picker ---------------------------------------------------------------------
    The one place this UI renders coordinates: the point the user chooses to submit, and the
@@ -1990,13 +2046,27 @@ $('map-save').onclick=async()=>{
   if(await act('simulation_point_save',{latitude,longitude,name:$('map-point-name').value}))await reloadMap();
 };
 
-function connect(){if(api||!window.pywebview?.api)return;api=window.pywebview.api;refresh();}
+// Only the visual snapshot pauses. The Python tray loop keeps running independently.
+function syncPolling(){
+  if(document.hidden||hiddenInTray){
+    if(pollTimer!==null)clearInterval(pollTimer);
+    pollTimer=null;
+  }else if(api&&pollTimer===null){
+    pollTimer=setInterval(()=>{
+      const dayChanged=updateDate();
+      refresh(!dayChanged);
+    },1500);
+    updateDate();
+    refresh();
+  }
+}
+document.addEventListener('visibilitychange',syncPolling);
+function connect(){if(api||!window.pywebview?.api)return;api=window.pywebview.api;syncPolling();}
 window.addEventListener('pywebviewready',connect);
 connect();
 // Only the isolated preview server sets this query. Native production uses the bridge only.
 if(new URLSearchParams(location.search).get('preview')==='1'){
-  api={snapshot:async()=>{const r=await fetch('/api/state');if(!r.ok)throw Error();return r.json();},dispatch:async(action,payload)=>{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,payload})});if(!r.ok)throw Error();return r.json();},simulation_map:async()=>{const r=await fetch('/api/simulation-map');if(!r.ok)throw Error();return r.json();}};
-  refresh();
+  api={snapshot:async log=>{const r=await fetch('/api/state?log='+(log||''));if(!r.ok)throw Error();return r.json();},dispatch:async(action,payload)=>{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,payload})});if(!r.ok)throw Error();return r.json();},simulation_map:async()=>{const r=await fetch('/api/simulation-map');if(!r.ok)throw Error();return r.json();}};
+  syncPolling();
 }
-setInterval(refresh,1500);
 setTimeout(()=>{if(!api)$('connection-error').hidden=false;},6000);

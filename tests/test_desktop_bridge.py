@@ -341,6 +341,31 @@ class DesktopBridgeTests(unittest.TestCase):
         self.controller.start.assert_not_called()
         self.controller.poll.assert_not_called()
 
+    def test_snapshot_reads_only_the_requested_log(self):
+        dorm = self.controller.store.history
+        dorm.return_value = 'dorm history'
+        with patch('desktop_bridge.gui.tail_log', return_value='network history') as network, \
+                patch.object(self.bridge, '_lptiyu_log', return_value='sports history') as sports:
+            readers = {'network': network, 'dorm': dorm, 'lptiyu': sports}
+            for selected in (None, '', 'invalid', 'network', 'dorm', 'lptiyu'):
+                with self.subTest(selected=selected):
+                    logs = self.bridge.snapshot(selected)['logs']
+                    expected = {key: read.return_value for key, read in readers.items() if key == selected}
+                    self.assertEqual(logs, expected)
+                    for key, read in readers.items():
+                        self.assertEqual(read.call_count, int(key == selected))
+                        read.reset_mock()
+            self.assertEqual(self.bridge.snapshot()['logs'],
+                             {key: read.return_value for key, read in readers.items()})
+
+    def test_preview_log_selection_does_not_modify_stored_history(self):
+        preview = PreviewBridge()
+        preview.dispatch('network_check')
+        full = preview.snapshot()['logs']
+        self.assertEqual(preview.snapshot(None)['logs'], {})
+        self.assertEqual(preview.snapshot('network')['logs'], {'network': full['network']})
+        self.assertEqual(preview.snapshot()['logs'], full)
+
     def test_concurrent_network_operation_is_rejected(self):
         self.bridge._network_gate.acquire()
         try:
@@ -1141,6 +1166,19 @@ class AccountSwitchTests(unittest.TestCase):
         self.assertEqual(first_root.parent.parent, self.root / 'accounts')
         self.assertEqual(second_root, self.root / 'accounts' / self.bridge.snapshot()['accounts']['active'] / 'idm')
 
+    def test_active_account_status_uses_its_row_without_a_second_read(self):
+        self.accounts.add('张三')
+        active_id = self.accounts.registry().active_id()
+        active = self.accounts.idm_store(active_id)
+        with patch.object(active, 'exists', return_value=True), \
+                patch.object(active, 'load', return_value=MagicMock(username='active-user')) as load:
+            snapshot = self.bridge.snapshot(None)
+        load.assert_called_once_with()
+        self.assertTrue(snapshot['dorm']['has_idm_credentials'])
+        self.assertEqual(snapshot['dorm']['idm_username'], 'active-user')
+        for row in snapshot['accounts']['items']:
+            self.assertEqual(row['idm_username'], 'active-user' if row['id'] == active_id else '')
+
     def test_a_broken_registry_degrades_the_dorm_block_and_not_the_snapshot(self):
         (self.root / 'accounts' / 'accounts.json').write_text('{', encoding='utf-8')
         state = self.bridge.snapshot()
@@ -1237,9 +1275,43 @@ class AgentSnapshotTickTests(unittest.TestCase):
         self.bridge._agent = True
         self.runtime = self.root / 'runtime.json'
 
-    def _write_runtime(self, state, updated_at, detail=''):
+    def _write_runtime(self, state, updated_at, detail='', update=None):
         agent_ipc.write_snapshot(self.runtime, agent_ipc.RuntimeSnapshot(
-            'boot', state, False, '', detail, updated_at))
+            'boot', state, False, '', detail, updated_at, update or {}))
+
+    def test_agent_health_and_update_progress_recover_together(self):
+        now = dt.datetime.now().astimezone()
+        old = now - dt.timedelta(minutes=40)
+        update = {'state': 'downloading', 'latest_version': '2.0', 'progress': 60}
+        self.bridge._tick()
+        self.assertEqual(self.bridge.snapshot()['network']['agent_health'], 'waiting')
+        for when, health, state in ((now, 'running', 'downloading'), (old, 'stale', 'idle'),
+                                    (now, 'running', 'downloading')):
+            self._write_runtime('online_external', when.isoformat(), update=update)
+            self.bridge._tick()
+            snapshot = self.bridge.snapshot(None)
+            self.assertEqual(snapshot['network']['agent_health'], health)
+            self.assertEqual(snapshot['update']['state'], state)
+            self.assertEqual(snapshot['update']['progress'], 0 if health == 'stale' else 60)
+        self._write_runtime('online_external', now.isoformat(), update={'state': 'invalid'})
+        self.bridge._tick()
+        self.assertEqual(self.bridge.snapshot()['update']['state'], 'idle')
+        self.runtime.write_text('{}', encoding='utf-8')
+        self.bridge._tick()
+        self.assertEqual(self.bridge.snapshot()['network']['agent_health'], 'waiting')
+
+    def test_disabling_startup_clears_the_previous_service_status(self):
+        self._write_runtime('online_external', dt.datetime.now().astimezone().isoformat(),
+                            update={'state': 'installing', 'progress': 100})
+        self.bridge._tick()
+        with patch('desktop_bridge.gui.save_gui_settings'), patch('desktop_bridge.gui.set_startup_enabled'):
+            result = self.bridge.dispatch('network_save', {'username': 'student', 'interval': 60, 'startup': False})
+        self.assertTrue(result['ok'])
+        snapshot = self.bridge.snapshot(None)
+        self.assertEqual(snapshot['network']['state'], 'stopped')
+        self.assertEqual(snapshot['network']['agent_health'], 'disabled')
+        self.assertEqual(snapshot['update']['state'], 'idle')
+        self.assertNotIn('安装前会征求确认', snapshot['update']['message'])
 
     def test_a_fresh_snapshot_keeps_its_mapping_and_shows_the_detection_time(self):
         fresh = dt.datetime.now().astimezone().replace(microsecond=0) - dt.timedelta(seconds=5)
@@ -1264,7 +1336,7 @@ class AgentSnapshotTickTests(unittest.TestCase):
         network = self.bridge.snapshot()['network']
         self.assertEqual(network['state'], 'error', '冻结的快照绝不能继续显示「连接正常」')
         self.assertEqual(network['message'],
-                         f'后台检测已停止响应（最近一次检测于 {frozen.strftime("%H:%M")}）')
+                         f'后台检测已停止响应（最后同步于 {frozen.strftime("%H:%M")}）')
         self.assertEqual(network['checked'], frozen.strftime('%H:%M:%S'))
         self.assertEqual(self.bridge._last_agent.state, 'online_external',
                          '仍记录最后一份快照，重试/抑制通知还要用到它')

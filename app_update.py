@@ -568,6 +568,13 @@ _AGENT_UPDATE_STATES = frozenset({
     'installing', 'installed', 'error',
 })
 
+# 只传递 desktop_ui/app.js 的 updateRecoveryLabel 识别的安装阶段。
+# 代理的其他 detail 可能含有内部异常和调用栈信息，留在后台。
+_AGENT_RECOVERY_DETAILS = {
+    'installing': ('installer recovery pending',),
+    'installed': ('reboot required', 'tray deferred'),
+}
+
 
 class UpdateController:
     """Holds the update state the interface shows.
@@ -605,16 +612,18 @@ class UpdateController:
         if set(block) - _AGENT_UPDATE_FIELDS:
             return False
         state = block.get('state')
-        if state not in _AGENT_UPDATE_STATES:
+        if not isinstance(state, str) or state not in _AGENT_UPDATE_STATES:
             return False
         progress = block.get('progress', 0)
         if type(progress) is not int or not 0 <= progress <= 100:
             progress = 0
         changes = block.get('changes')
         text = lambda name: block.get(name) if isinstance(block.get(name), str) else ''
+        detail = text('detail')
         values = dict(
             state=state, latest_version=text('latest_version'), progress=progress,
             checked=text('checked'), message=text('message'),
+            detail=detail if detail in _AGENT_RECOVERY_DETAILS.get(state, ()) else '',
             changes=changes if isinstance(changes, dict) else _no_changes(),
         )
         if isinstance(current_version, str) and current_version:
@@ -625,7 +634,7 @@ class UpdateController:
     def disconnect(self, message='后台自动更新未在运行，请先开启后台检测。'):
         """The agent is gone: stop showing a stale "ready" the interface cannot act on."""
         self._package = None
-        self._set(state='idle', latest_version='', progress=0, downloaded_bytes=0,
+        self._set(state='idle', latest_version='', detail='', progress=0, downloaded_bytes=0,
                   total_bytes=0, changes=_no_changes(), message=message)
         return True
 

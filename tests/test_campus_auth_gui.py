@@ -1,5 +1,6 @@
 import configparser
 import datetime as dt
+import io
 import queue
 import tempfile
 import unittest
@@ -333,6 +334,32 @@ class StartupOptionTests(unittest.TestCase):
 
 
 class LogTailTests(unittest.TestCase):
+    def test_large_log_reads_only_the_tail_including_split_utf8_and_crlf(self):
+        prefix = b"old\r\n" * 200_000
+        for ending in (b"", b"\r\n"):
+            with self.subTest(ending=ending):
+                # Both the requested lines and a UTF-8 character can span reads.
+                data = prefix + ("中文" * 5000 + "\r\n\r\n末行").encode() + ending
+                stream = io.BytesIO(data)
+                path = mock.Mock()
+                path.open.return_value = stream
+                with mock.patch.object(stream, "read", wraps=stream.read) as read:
+                    result = campus_auth_gui.tail_log(path, 3)
+                self.assertEqual(result, "中文" * 5000 + "\n\n末行")
+                self.assertTrue(read.called)
+                self.assertTrue(all(call.args and call.args[0] > 0 for call in read.call_args_list))
+                self.assertLess(sum(call.args[0] for call in read.call_args_list), len(data) // 4)
+
+    def test_tail_matches_splitlines_for_short_empty_and_malformed_files(self):
+        for data in (b"", b"\n", b"end\n\n", b"a\rb\xff\rc", b"one\r\ntwo\nthree"):
+            for count in (0, 1, 2, 3, 300):
+                with self.subTest(data=data, count=count):
+                    path = mock.Mock()
+                    path.open.return_value = io.BytesIO(data)
+                    expected = data.decode("utf-8", errors="replace").splitlines()
+                    self.assertEqual(campus_auth_gui.tail_log(path, count),
+                                     "\n".join(expected[-count:]) if count else "")
+
     def test_tail_log_returns_requested_recent_lines(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             log_path = Path(temp_dir) / "campus_auth.log"

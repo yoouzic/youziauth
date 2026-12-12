@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app_update
+from auto_update import UpdateStatus
 from urllib.error import HTTPError, URLError
 
 
@@ -68,6 +69,38 @@ class Response(io.BytesIO):
     def __init__(self, data):
         super().__init__(data)
         self.status = 200
+
+
+class AgentStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.controller = app_update.UpdateController('1.4.4', Path('.'), manual=False)
+        self.addCleanup(self.controller.close)
+
+    def test_recovery_status_reaches_the_desktop_and_clears_on_disconnect(self):
+        for state, detail in (('installing', 'installer recovery pending'),
+                              ('installed', 'reboot required'),
+                              ('installed', 'tray deferred')):
+            with self.subTest(state=state, detail=detail):
+                status = UpdateStatus(state=state, detail=detail)
+                self.assertTrue(self.controller.adopt(status.to_dict()))
+                self.assertEqual(self.controller.snapshot()['detail'], detail)
+                self.controller.disconnect()
+                self.assertEqual(self.controller.snapshot()['detail'], '')
+
+    def test_recovery_status_is_not_retained_or_replaced_with_diagnostics(self):
+        for block in ({'state': 'installed'}, {'state': 'installed', 'detail': []},
+                      {'state': 'installed', 'detail': 'installer recovery pending'},
+                      {'state': 'error', 'detail': 'RuntimeError @ worker.py:27'}):
+            with self.subTest(block=block):
+                self.controller.adopt({'state': 'installed', 'detail': 'tray deferred'})
+                self.assertTrue(self.controller.adopt(block))
+                self.assertEqual(self.controller.snapshot()['detail'], '')
+
+    def test_invalid_state_does_not_replace_a_valid_snapshot(self):
+        self.controller.adopt({'state': 'installed', 'detail': 'reboot required'})
+        previous = self.controller.snapshot()
+        self.assertFalse(self.controller.adopt({'state': ['installed']}))
+        self.assertEqual(self.controller.snapshot(), previous)
 
 
 class UpdaterTests(unittest.TestCase):

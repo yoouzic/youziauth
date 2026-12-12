@@ -81,6 +81,7 @@ class DesktopRuntimeTests(unittest.TestCase):
         self.assertFalse(self.runtime.closing())
         self.runtime._handle(self.runtime.events.get_nowait())
         self.window.hide.assert_called_once()
+        self.window.run_js.assert_called_once_with('window.desktopHidden?.()')
         self.bridge._close.assert_not_called()
         self.assertFalse(self.runtime.closed.is_set())
 
@@ -88,6 +89,7 @@ class DesktopRuntimeTests(unittest.TestCase):
         self.runtime._handle('hide')
         self.window.minimize.assert_called_once()
         self.window.hide.assert_not_called()
+        self.window.run_js.assert_not_called()
 
     def test_dorm_tray_action_reuses_the_same_window(self):
         self.runtime._handle('dorm')

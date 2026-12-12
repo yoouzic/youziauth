@@ -103,7 +103,7 @@ def stale_agent_message(updated_at):
     """过期提示：知道最近检测时间就把 HH:MM 带上，不知道就省掉，而不是编一个时间。"""
     if updated_at is None:
         return AGENT_STALE_MESSAGE
-    return f'{AGENT_STALE_MESSAGE}（最近一次检测于 {updated_at.strftime("%H:%M")}）'
+    return f'{AGENT_STALE_MESSAGE}（最后同步于 {updated_at.strftime("%H:%M")}）'
 
 
 def network_settings(payload, previous):
@@ -374,13 +374,8 @@ class DesktopBridge(LocationProbe):
         self._worker = None
         self._monitoring = False
         self._startup_mode = startup_mode
-        self._agent = gui.is_startup_enabled()
-        self._state = 'stopped'
-        self._message = '等待检测校园网连接'
-        self._checked = ''
         self._notice = None
         self._notification_tracker = windows_notifications.NotificationTracker()
-        self._last_agent = None
         self._proxy_cache = None
         self._window_action = lambda action: None
         self._updates = UpdateController(read_current_version(gui.resource_path('VERSION')),
@@ -390,6 +385,22 @@ class DesktopBridge(LocationProbe):
                                          # 点一下确认 + 弹一次 UAC 的原因。状态来自
                                          # 常驻的提权代理。
                                          manual=False)
+        self._reset_agent_status(gui.is_startup_enabled())
+
+    def _reset_agent_status(self, enabled):
+        """An enabled startup task is not yet evidence of a responsive service."""
+        with self._lock:
+            self._agent = enabled
+            self._last_agent = None
+            self._checked = ''
+            if enabled:
+                self._agent_health = 'waiting'
+                self._state, self._message = 'checking', '等待系统认证代理…'
+                self._updates.disconnect('等待后台服务同步更新状态。')
+            else:
+                self._agent_health = 'disabled'
+                self._state, self._message = 'stopped', '等待检测校园网连接'
+                self._updates.disconnect('在「校园网」页开启开机自启动后，后台服务会自动检查更新。')
 
     def _start_updates(self):
         """Nothing to start: the privileged agent owns the update lifecycle.
@@ -651,17 +662,13 @@ class DesktopBridge(LocationProbe):
             item.update(status)
         return block
 
-    def _idm_status_for_active(self):
-        """当前账号的统一认证凭据状态。
-
-        账号层读不出来时只降级这一小块：**绝不能让整个快照失败** —— 那会让前端
-        显示「界面暂时无法连接后台」，把「账号文件坏了」误报成「后台连不上」。
-        """
-        try:
-            store = self._active_idm_store() if self._accounts is not None else None
-        except AccountError:
-            return {'has_idm_credentials': False, 'idm_username': ''}
-        return self._idm_credential_status(store)
+    def _idm_status_for_active(self, accounts):
+        """同一份快照复用当前账号那一行，避免重复解密。多账号出错时不能读全局凭据。"""
+        if self._accounts is None:
+            return self._idm_credential_status()
+        active = next((row for row in accounts['items'] if row['id'] == accounts['active']), {})
+        return {'has_idm_credentials': active.get('has_idm_credentials', False),
+                'idm_username': active.get('idm_username', '')}
 
     def _dorm_has_session(self):
         """学校登录态：本机是否保存着学校会话。
@@ -747,7 +754,21 @@ class DesktopBridge(LocationProbe):
             'rules': list(report.existing_rules),
         }
 
-    def snapshot(self):
+    def _read_logs(self, log_type, log_file):
+        """The desktop requests one visible tab, or None outside the records page."""
+        logs = {}
+        if log_type in ('network', 'all'):
+            logs['network'] = gui.tail_log(gui.resolve_log_path(self._config, log_file))
+        if log_type in ('dorm', 'all'):
+            try:
+                logs['dorm'] = self._dorm.store.history()
+            except Exception:  # A missing account must not break the rest of the snapshot.
+                logs['dorm'] = ''
+        if log_type in ('lptiyu', 'all'):
+            logs['lptiyu'] = self._lptiyu_log()
+        return logs
+
+    def snapshot(self, log_type='all'):
         """Read only. Never expose passwords, tokens, coordinates or raw school payloads."""
         with self._lock:
             settings = gui.load_gui_settings(self._config)
@@ -780,19 +801,17 @@ class DesktopBridge(LocationProbe):
                 schedule = '打卡设置无法读取，请打开寝室打卡设置重新保存'
                 settings_error = schedule
             task = result.task if result is not None else None
-            try:
-                dorm_log = self._dorm.store.history()
-            except Exception:  # noqa: BLE001
-                dorm_log = ''
+            accounts = self._accounts_snapshot()
             accounts_error = self._accounts.error if self._accounts is not None else ''
             return {
                 'preview': False,
                 'update': self._updates.snapshot(),
                 'location': self._location_snapshot(location_source),
-                'accounts': self._accounts_snapshot(),
+                'accounts': accounts,
                 'network': {
                     'username': '' if settings.username == 'YOUR_STUDENT_ID' else settings.username,
                     'interval': settings.check_interval_seconds, 'startup': self._agent,
+                    'agent_health': self._agent_health,
                     'monitoring': self._monitoring or self._agent,
                     'busy': self._network_gate.locked(), 'state': self._state,
                     'message': self._message, 'checked': self._checked,
@@ -809,14 +828,10 @@ class DesktopBridge(LocationProbe):
                     # 学校登录态：只暴露「本机有没有会话」，绝不回传会话内容本身。
                     'has_session': self._dorm_has_session(),
                     # 只暴露「是否已保存」与学号，绝不回传密码；多账号下读的是当前账号那一份。
-                    **self._idm_status_for_active(),
+                    **self._idm_status_for_active(accounts),
                 },
                 'lptiyu': self._lptiyu_snapshot(),
-                'logs': {
-                    'network': gui.tail_log(gui.resolve_log_path(self._config, settings.log_file)),
-                    'dorm': dorm_log,
-                    'lptiyu': self._lptiyu_log(),
-                },
+                'logs': self._read_logs(log_type, settings.log_file),
                 'proxy': self._proxy_snapshot(),
             }
 
@@ -894,9 +909,9 @@ class DesktopBridge(LocationProbe):
             gui.save_gui_settings(self._config, settings)
             if startup != self._agent:
                 gui.set_startup_enabled(startup)
-                self._agent = gui.is_startup_enabled()
-                if self._agent != startup:
+                if gui.is_startup_enabled() != startup:
                     raise RuntimeError('账号已保存；开机自启动未变更，请完成 Windows 管理员授权后重试。')
+                self._reset_agent_status(startup)
             if self._agent:
                 self._agent_command('reload-config')
             return '校园网设置已保存'
@@ -1456,34 +1471,29 @@ class DesktopBridge(LocationProbe):
                 snapshot = agent_ipc.read_snapshot(gui.agent_runtime_path(self._config))
             except (OSError, ValueError):
                 with self._lock:
-                    self._state, self._message = 'checking', '等待系统认证代理…'
-                # 代理没在跑，就没有人在做更新：不能继续显示一个界面已经无法执行的
-                # 「可以安装」，那会让用户对着一个永远装不上的按钮点。
-                self._updates.disconnect('后台自动更新未在运行；在「校园网」页开启后台检测后会自动检查。')
+                    if self._agent and self._agent_health != 'waiting':
+                        self._reset_agent_status(True)
                 return
             updated_at = agent_snapshot_updated_at(snapshot)
-            if agent_snapshot_is_stale(snapshot, self._agent_check_interval()):
-                # 冻结的快照曾经恰好停在 online，于是界面一直说「连接正常」。过期数据
-                # 只能作为「代理停止响应」的证据：状态改报 error，时间照实写出来，
-                # 但绝不再用它触发托盘通知（那会把用户引向错误的处理方向）。
-                with self._lock:
-                    self._last_agent = snapshot
+            stale = agent_snapshot_is_stale(snapshot, self._agent_check_interval())
+            with self._lock:
+                if not self._agent:  # Disabled while runtime.json was being read.
+                    return
+                self._last_agent = snapshot
+                self._checked = updated_at.strftime('%H:%M:%S') if updated_at else ''
+                if stale:
+                    # 网络和更新来自同一份快照，过期后都不能继续展示为正常运行。
+                    self._agent_health = 'stale'
                     self._state = 'error'
                     self._message = stale_agent_message(updated_at)
-                    if updated_at is not None:
-                        self._checked = updated_at.strftime('%H:%M:%S')
-                return
-            state = {'online_external':'online', 'online_campus':'online',
-                     'waiting_for_network':'checking', 'auth_failed':'offline'}.get(snapshot.state, 'error')
-            with self._lock:
+                    self._updates.disconnect('后台服务已停止响应，暂时无法确认更新进度。')
+                    return
+                self._agent_health = 'running'
+                state = {'online_external':'online', 'online_campus':'online',
+                         'waiting_for_network':'checking', 'auth_failed':'offline'}.get(snapshot.state, 'error')
                 self._state, self._message = state, snapshot.detail or snapshot.state
-                self._last_agent = snapshot
-                # 面板显示「最近检测 · HH:MM:SS」，而不是永远停在「尚未执行连接检测」。
-                self._checked = updated_at.strftime('%H:%M:%S')
-            # 自动更新状态跟着同一条快照进来：更新页显示的是提权代理的真实进度，
-            # 而不是界面自己另做一次检查。
-            if isinstance(getattr(snapshot, 'update', None), dict) and snapshot.update:
-                self._updates.adopt(snapshot.update)
+                if not self._updates.adopt(getattr(snapshot, 'update', None)):
+                    self._updates.disconnect('后台服务暂未提供有效的更新状态。')
             toast = self._notification_tracker.evaluate(snapshot)
             if toast:
                 windows_notifications.show_toast(toast)
@@ -1675,7 +1685,7 @@ class PreviewBridge(LocationProbe):
         simulation['point'] = _point_sample(active)
         return {'ok': True, 'message': f'演示：已删除选点「{label}」，已自动切换到「{active["name"]}」。'}
 
-    def snapshot(self):
+    def snapshot(self, log_type='all'):
         if self._update_started is not None:
             elapsed = time.monotonic() - self._update_started
             update = self._data['update']
@@ -1687,6 +1697,8 @@ class PreviewBridge(LocationProbe):
                 update.update(state='verifying', progress=100, downloaded_bytes=update['total_bytes'],
                               message='正在演示签名校验，未运行系统校验程序。')
         data = copy.deepcopy(self._data)
+        if log_type != 'all':
+            data['logs'] = {key: text for key, text in data['logs'].items() if key == log_type}
         lp = data['lptiyu']
         member_id = lp['members']['active']
         lp['settings']['term_run_limit'] = _active_lptiyu_member(lp['members']).get('term_run_limit')

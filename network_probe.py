@@ -103,8 +103,20 @@ def probe_once(
         return False
 
 
-def probe_internet_once(url: str, expected_body: str, timeout: int) -> bool:
+def probe_internet_once(url: str, expected_body: Optional[str], timeout: int) -> bool:
     return probe_once(url, timeout, expected_body=expected_body)
+
+
+def _working_endpoint(timeout: int, preferred: Optional[str] = None) -> Optional[str]:
+    probes: list[tuple[str, Optional[str]]] = list(CONNECTIVITY_PROBES)
+    probes.extend((url, None) for url in DIRECT_204_PROBES)
+    if preferred:
+        # Stable sort keeps every other endpoint in its original fallback order.
+        probes.sort(key=lambda probe: probe[0] != preferred)
+    for url, expected_body in probes:
+        if probe_internet_once(url, expected_body, timeout):
+            return url
+    return None
 
 
 def check_external_internet(timeout: int) -> bool:
@@ -115,12 +127,7 @@ def check_external_internet(timeout: int) -> bool:
     proxy node rather than a dead uplink. One answer from either family is
     enough -- the question is reachability, not which host was reachable.
     """
-    if any(
-        probe_internet_once(url, expected_body, timeout)
-        for url, expected_body in CONNECTIVITY_PROBES
-    ):
-        return True
-    return any(probe_once(url, timeout) for url in DIRECT_204_PROBES)
+    return _working_endpoint(timeout) is not None
 
 
 def check_proxy_path(timeout: int) -> bool:
@@ -155,9 +162,18 @@ class NetworkProbe:
         portal_check: Callable[[str, int], bool] = check_portal_reachable,
         proxy_path_check: Callable[[int], bool] = check_proxy_path,
     ):
-        self.internet_check = internet_check
+        self._preferred_url: Optional[str] = None
+        self.internet_check = (
+            self._check_uplink if internet_check is check_external_internet else internet_check
+        )
         self.portal_check = portal_check
         self.proxy_path_check = proxy_path_check
+
+    def _check_uplink(self, timeout: int) -> bool:
+        # Retain only the order hint. Even the last success must pass a fresh probe.
+        endpoint = _working_endpoint(timeout, self._preferred_url)
+        self._preferred_url = endpoint
+        return endpoint is not None
 
     def observe(self, config) -> NetworkObservation:
         timeout = max(1, min(int(config.request_timeout_seconds), 8))

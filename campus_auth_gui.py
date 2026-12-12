@@ -352,12 +352,25 @@ def save_gui_settings(
 
 
 def tail_log(path: Path, max_lines: int = DEFAULT_LOG_LINES) -> str:
-    if max_lines <= 0 or not path.exists():
+    if max_lines <= 0:
         return ""
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Read one extra newline so a partial first line can never reach the UI.
+        # Decode only after joining blocks: a UTF-8 character or CRLF may span two.
+        with path.open("rb") as stream:
+            position = stream.seek(0, os.SEEK_END)
+            blocks = []
+            newlines = 0
+            while position and newlines <= max_lines:
+                size = min(position, 16 * 1024)
+                position -= size
+                stream.seek(position)
+                block = stream.read(size)
+                blocks.append(block)
+                newlines += block.count(b"\n")
     except OSError:
         return ""
+    lines = b"".join(reversed(blocks)).decode("utf-8", errors="replace").splitlines()
     return "\n".join(lines[-max_lines:])
 
 

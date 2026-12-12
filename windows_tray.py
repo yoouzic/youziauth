@@ -127,6 +127,8 @@ if is_supported():
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
     user32.CreateWindowExW.restype = wintypes.HWND
     user32.CreateWindowExW.argtypes = [
         wintypes.DWORD,
@@ -230,35 +232,58 @@ class WindowsTrayIcon:
         self._thread: Optional[threading.Thread] = None
         self._hwnd = None
         self._hicon = None
-        self._icon_added = False
+        self._icon_lock = threading.RLock()
+        self._published: Optional[tuple[TrayStatus, str]] = None
+        self._taskbar_created = 0
+        self._stopping = False
         self._wnd_proc = None
 
     def start(self) -> bool:
         if not is_supported():
             return False
         if self._thread and self._thread.is_alive():
-            return self._icon_added
+            return self._published is not None
         self._ready.clear()
+        self._stopping = False
         self._thread = threading.Thread(target=self._message_loop, daemon=True)
         self._thread.start()
-        return self._ready.wait(3) and self._icon_added
+        return self._ready.wait(3) and self._published is not None
 
     def update(self, status: TrayStatus, detail: str = "") -> None:
-        self.status = status
-        self.detail = detail
-        if self._hwnd and self._icon_added:
-            shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(self._notify_data()))
+        with self._icon_lock:
+            self.status, self.detail = status, detail
+            self._publish_icon()
+
+    def _publish_icon(self, *, restoring: bool = False) -> None:
+        # Called under _icon_lock by the desktop and the tray window threads.
+        # Only cache confirmed writes so the next tick retries a failed change.
+        current = (self.status, self.detail)
+        if self._stopping or not self._hwnd or self._published == current:
+            return
+        command = self.NIM_ADD if self._published is None else self.NIM_MODIFY
+        data = ctypes.byref(self._notify_data())
+        # A repeated TaskbarCreated can arrive while the icon still exists.
+        if shell32.Shell_NotifyIconW(command, data) or (
+            restoring and shell32.Shell_NotifyIconW(self.NIM_MODIFY, data)
+        ):
+            self._published = current
+
+    def _remove_icon(self) -> None:
+        with self._icon_lock:
+            self._stopping = True
+            if self._hwnd and self._published is not None:
+                shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._notify_data()))
+                self._published = None
 
     def stop(self) -> None:
         if not is_supported():
             return
-        if self._hwnd and self._icon_added:
-            shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._notify_data()))
-            self._icon_added = False
+        self._remove_icon()
         if self._hwnd:
             user32.PostMessageW(self._hwnd, self.WM_CLOSE, 0, 0)
 
     def _message_loop(self) -> None:
+        self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         self._wnd_proc = WNDPROC(self._handle_message)
         hinstance = kernel32.GetModuleHandleW(None)
         window_class = WNDCLASSW()
@@ -282,11 +307,10 @@ class WindowsTrayIcon:
             None,
         )
         self._hicon = user32.LoadIconW(None, self.IDI_APPLICATION)
-        self._icon_added = bool(
-            shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(self._notify_data()))
-        )
+        with self._icon_lock:
+            self._publish_icon()
         self._ready.set()
-        if not self._icon_added:
+        if self._published is None:
             if self._hwnd:
                 user32.DestroyWindow(self._hwnd)
                 self._hwnd = None
@@ -327,6 +351,12 @@ class WindowsTrayIcon:
         return self._hicon
 
     def _handle_message(self, hwnd, message, wparam, lparam):
+        if self._taskbar_created and message == self._taskbar_created:
+            # Explorer lost its icons. Restore the most recently requested state.
+            with self._icon_lock:
+                self._published = None
+                self._publish_icon(restoring=True)
+            return 0
         if message == self.WM_TRAYICON:
             if lparam == self.WM_RBUTTONUP:
                 self._show_context_menu(hwnd)
@@ -334,12 +364,11 @@ class WindowsTrayIcon:
                 self.on_command("show")
             return 0
         if message == self.WM_CLOSE:
-            if self._icon_added:
-                shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._notify_data()))
-                self._icon_added = False
+            self._remove_icon()
             user32.DestroyWindow(hwnd)
             return 0
         if message == self.WM_DESTROY:
+            self._hwnd = None
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, message, wparam, lparam)

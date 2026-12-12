@@ -448,6 +448,20 @@ class SessionLoginTests(unittest.TestCase):
         # 页面已经在收尾落点：**一次导航都不该发生** —— 导航就是把正在走的跳转打断
         # （「第一次登录成功后页面被跳走」就是这么来的）。只等 SPA 触发 exchange-token。
         self.assertEqual(self.navigations, [])
+        self.context.clear_cookies.assert_not_called()
+
+    def test_callback_in_progress_does_not_start_another_login_with_saved_credentials(self):
+        self.seed_session()
+        self.page.url = 'https://of.swu.edu.cn/#/casLogin'
+        self.page.wait_for_timeout.side_effect = lambda delay: self.capture(Mock(
+            url='https://of.swu.edu.cn/gateway/auth/exchange-token', status=200,
+            headers={'fighter-auth-token': 'new-token'}))
+        with patch.object(dorm_login, 'enter_idm_login') as enter:
+            student = dorm_login.login(self.store, self.api, threading.Event(),
+                                        interactive=False, idm_credentials=Mock())
+        self.assertEqual(student, 'student')
+        enter.assert_not_called()
+        self.context.clear_cookies.assert_not_called()
 
     def test_silent_success_follows_the_server_next_hop_instead_of_restarting(self):
         """★ 认证通过后必须顺着服务端给的下一跳走完 SSO，而不是从 CAS 初始页重走。
@@ -814,9 +828,16 @@ class SessionLoginTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('YOUZIAUTH_BROWSER_TESTS') == '1', 'Opt-in native browser test')
 class BrowserSessionRuntimeTests(unittest.TestCase):
     def test_native_browser_restores_encrypted_session_after_process_restart(self):
+        import datetime as dt
         from urllib.parse import urlsplit
+        from playwright.sync_api import APIRequestContext
         from dorm_api import SwuApi
+        from dorm_checkin import SHANGHAI
         from dorm_panel import DormController
+        # Browser routes do not intercept page.request.get(). Keep the whole
+        # fixture offline, including the fallback when the mock session expires.
+        self.enterContext(patch.object(APIRequestContext, 'get', return_value=Mock(headers={})))
+        self.enterContext(patch.object(dorm_login, 'resolve_idm_credentials', return_value=None))
         native_browser = dorm_login.owned_browser
         launches, restored_requests = [], []
         accept_session = True
@@ -869,6 +890,8 @@ class BrowserSessionRuntimeTests(unittest.TestCase):
             restarted = Store(Path(directory))
             reject_old_token = True
             controller = DormController(restarted)
+            # The recovery being tested is only scheduled inside the evening window.
+            controller.engine.clock = lambda: dt.datetime(2026, 10, 4, 22, tzinfo=SHANGHAI)
             controller.api = controller.engine.api = api
             try:
                 self.assertTrue(controller.start('query'))

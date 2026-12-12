@@ -24,12 +24,12 @@ function stubContext(){
 }
 function harness(source='windows',extras={}){
   const html=fs.readFileSync(path.join(__dirname,'../desktop_ui/index.html'),'utf8');
-  const elements=new Map(),actions=[],navigation=[];
+  const elements=new Map(),actions=[],navigation=[],logTabs=[];
   for(const match of html.matchAll(/<(\w+)\b([^>]*)>/g)){
     const attributes=Object.fromEntries([...match[2].matchAll(/([\w-]+)="([^"]*)"/g)].map(a=>[a[1],a[2]]));
     const id=attributes.id,action=attributes['data-action'];
     const classes=new Set((attributes.class||'').split(/\s+/));
-    if(!id&&!action&&!classes.has('nav-link'))continue;
+    if(!id&&!action&&!attributes['data-log']&&!classes.has('nav-link'))continue;
     const element={
       id,tagName:match[1].toUpperCase(),value:attributes.value||'',min:attributes.min||'',max:attributes.max||'',
       // Read the attribute, not a bare default: index.html ships 在线底图 already checked.
@@ -53,6 +53,10 @@ function harness(source='windows',extras={}){
     };
     if(id)elements.set(id,element);
     if(action)actions.push(element);
+    if(attributes['data-log']){
+      element.dataset.log=attributes['data-log'];
+      logTabs.push(element);
+    }
     if(classes.has('nav-link'))navigation.push(element);
   }
   const saveSource={id:'save-location-source',tagName:'BUTTON',disabled:false,textContent:'保存定位来源',
@@ -94,7 +98,11 @@ function harness(source='windows',extras={}){
     active_id:'p1',
     tile_url:'https://tile.openstreetmap.org/{z}/{x}/{y}.png',attribution:'© OpenStreetMap contributors',max_zoom:19,
     ...(extras.providers?{providers:extras.providers}:{})};
-  const api={snapshot:async()=>structuredClone(data),dispatch:async(action,payload)=>{
+  const requests=[];
+  const api={snapshot:async(log)=>{
+    requests.push(log);
+    return structuredClone({...data,logs:log?{[log]:data.logs[log]}:{}});
+  },dispatch:async(action,payload)=>{
     calls.push({action,payload});
     if(action==='dorm_save')Object.assign(data.dorm.settings,payload);
     if(action==='lptiyu_save'){
@@ -181,18 +189,22 @@ function harness(source='windows',extras={}){
     }
     return {ok:true,message:'操作完成'};
   },simulation_map:async()=>structuredClone(map)};
-  const context=vm.createContext({console,URLSearchParams,Intl,Date,Promise,
-    location:{hash:'#network',search:''},setInterval(){},
+  const intervals=new Set(),listeners={};
+  const context=vm.createContext({console,URLSearchParams,Intl,Date:extras.Date||Date,Promise,
+    location:{hash:'#network',search:''},
+    setInterval(fn){intervals.add(fn);return fn;},clearInterval(fn){intervals.delete(fn);},
     // Tile loading needs globals the real window has but the sandbox does not: without them the
     // picker must still work, which is exactly what the untouched tests keep proving.
     setTimeout:extras.setTimeout||function(){},clearTimeout:extras.clearTimeout||function(){},
     Image:extras.Image,getComputedStyle:extras.getComputedStyle,
     window:{addEventListener(){},scrollTo(){},pywebview:{api}},
-    document:{getElementById:id=>elements.get(id)||null,
+    document:{getElementById:id=>elements.get(id)||null,hidden:!!extras.hidden,
+      addEventListener(event,fn){listeners[event]=fn;},
       createElement(tag){return {tagName:String(tag).toUpperCase(),value:'',textContent:'',selected:false,
                                 href:'',target:'',rel:''};},
       querySelectorAll:selector=>{
       if(selector==='[data-action]')return actions;
+      if(selector==='[data-log]')return logTabs;
       if(selector==='.nav-link')return navigation;
       // 动作名要按整串匹配：'check-updates' 的子串会命中 'install-update' 之类，
       // 那样一个按钮会被当成另一个按钮，禁用状态看起来「没生效」。
@@ -204,7 +216,10 @@ function harness(source='windows',extras={}){
     }},
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../desktop_ui/app.js'),'utf8'),context);
-  return {el,data,api,map,calls,context,stop,navigation,refresh:()=>vm.runInContext('refresh()',context),
+  return {el,data,api,map,calls,context,stop,navigation,requests,intervals,
+    setHidden(hidden){context.document.hidden=hidden;listeners.visibilitychange?.();},
+    selectLog(type){return logTabs.find(tab=>tab.dataset.log===type).onclick();},
+    refresh:()=>vm.runInContext('refresh()',context),
     // 日志滚动的状态在 app.js 里，测试只读地检查它，不去碰界面逻辑。
     logView:()=>vm.runInContext('logView',context),
     // 用户滚动：位置和滚动事件要一起发生，否则 1.5 秒心跳那边看到的还是旧位置。
@@ -214,6 +229,129 @@ function harness(source='windows',extras={}){
     navigate(page){context.location.hash='#'+page;vm.runInContext('navigate()',context);}};
 }
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('hidden startup and tray idle suspend polling, resume once with fresh data and keep edits',async()=>{
+  const h=harness('windows',{hidden:true});await settle();
+  assert.deepEqual(h.requests,[]);
+  h.setHidden(false);await settle();
+  assert.deepEqual(h.requests,[null]);
+  h.el('username').value='draft';
+  h.el('network-form').fire('input');
+  h.setHidden(true);
+  assert.equal(h.intervals.size,0);
+  h.data.network.message='restored';
+  h.setHidden(false);h.setHidden(false);await settle();
+  assert.equal(h.intervals.size,1);
+  assert.deepEqual(h.requests,[null,null]);
+  assert.equal(h.el('network-status').textContent,'restored');
+  assert.equal(h.el('username').value,'draft');
+});
+
+test('a date change while the window is hidden is visible on return',async()=>{
+  let day=11;
+  class Clock extends Date{constructor(...args){super(...(args.length?args:[2026,11,day,12]));}}
+  const h=harness('windows',{Date:Clock});await settle();
+  assert.match(h.el('date-label').textContent,/12月11日/);
+  h.setHidden(true);day=12;h.setHidden(false);await settle();
+  assert.match(h.el('date-label').textContent,/12月12日/);
+});
+
+test('native tray hide overrides a visible WebView2 document until the desktop reopens',async()=>{
+  const h=harness();await settle();
+  h.context.window.desktopHidden();
+  h.setHidden(false);
+  assert.equal(h.intervals.size,0);
+  assert.deepEqual(h.requests,[null]);
+  h.context.window.desktopNavigate('network');await settle();
+  assert.equal(h.intervals.size,1);
+  assert.deepEqual(h.requests,[null,null]);
+});
+
+test('unchanged polling leaves the DOM intact and still recovers after a failed snapshot',async()=>{
+  const h=harness();await settle();
+  const [poll]=h.intervals;
+  const releaseLink=h.el('update-changes-note').children[1];
+  const firstOption=h.el('dorm-account').options[0];
+  for(let i=0;i<3;i++){poll();await settle();}
+  assert.equal(h.requests.length,4);
+  assert.equal(h.el('update-changes-note').children[1],releaseLink);
+  assert.equal(h.el('dorm-account').options[0],firstOption);
+  const snapshot=h.api.snapshot;
+  h.api.snapshot=async()=>{throw Error('disconnected');};
+  poll();await settle();
+  assert.equal(h.el('connection-error').hidden,false);
+  h.api.snapshot=snapshot;
+  poll();await settle();
+  assert.equal(h.el('connection-error').hidden,true);
+  h.data.network.message='updated';
+  poll();await settle();
+  assert.equal(h.el('network-status').textContent,'updated');
+});
+
+test('resuming during a pending poll ignores its old result and reads fresh data',async()=>{
+  const h=harness();await settle();
+  const snapshot=h.api.snapshot;
+  let finish;
+  h.api.snapshot=()=>new Promise(resolve=>finish=resolve);
+  const [poll]=h.intervals;
+  poll();
+  h.setHidden(true);
+  h.api.snapshot=snapshot;
+  h.setHidden(false);
+  const previous=structuredClone(h.data);
+  h.data.network.message='latest';
+  finish(previous);await settle();
+  assert.equal(h.el('network-status').textContent,'latest');
+  assert.equal(h.intervals.size,1);
+});
+
+test('manual refresh joining an unchanged poll still jumps to the latest record',async()=>{
+  const h=harness('windows',{logs:{network:'same record'}});await settle();
+  h.navigate('records');await settle();
+  h.scrolled(0);
+  const [poll]=h.intervals;
+  poll();
+  await h.el('refresh-records').onclick();
+  assert.equal(h.el('log-output').scrollTop,h.el('log-output').scrollHeight);
+});
+
+test('the monitor never reports a missing or frozen system agent as running',async()=>{
+  const h=harness();await settle();
+  Object.assign(h.data.network,{startup:true,agent_health:'waiting',state:'checking'});
+  await h.refresh();
+  assert.match(h.el('monitor-summary').textContent,/等待/);
+  Object.assign(h.data.network,{agent_health:'stale',state:'error'});
+  await h.refresh();
+  assert.match(h.el('monitor-badge').textContent,/未响应/);
+  assert.match(h.el('monitor-summary').textContent,/未响应/);
+  assert.doesNotMatch(h.el('agent-hint').textContent,/持续运行/);
+  h.data.network.agent_health='running';await h.refresh();
+  assert.match(h.el('monitor-summary').textContent,/运行中/);
+});
+
+test('records request only the visible log, including when switching during a slow read',async()=>{
+  const h=harness('windows',{logs:{network:'first log',dorm:'second log',lptiyu:'third log'}});
+  await settle();
+  assert.deepEqual(h.requests,[null]);
+  h.navigate('records');await settle();
+  assert.equal(h.el('log-output').textContent,'first log');
+  const snapshot=h.api.snapshot;
+  let finish;
+  h.api.snapshot=async log=>{
+    const next=await snapshot(log);
+    if(log==='dorm')await new Promise(resolve=>finish=resolve);
+    return next;
+  };
+  h.selectLog('dorm');await settle();
+  h.selectLog('lptiyu');
+  assert.equal(h.el('log-output').hidden,true);
+  finish();await settle();
+  assert.deepEqual(h.requests,[null,'network','dorm','lptiyu']);
+  assert.equal(h.el('log-output').textContent,'third log');
+  h.navigate('network');await h.refresh();
+  assert.equal(h.requests.at(-1),null);
+});
+
 function pickSource(h,source){h.el('location-source').value=source;h.el('location-source').listeners.change();}function saveSource(h){return h.el('save-location-source').listeners.click();}
 function saveSchedule(h){return h.el('dorm-form').listeners.submit({preventDefault(){}});}
 

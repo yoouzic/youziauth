@@ -13,6 +13,7 @@ from ctypes import wintypes
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import agent_ipc
 import campus_auth_gui as gui
@@ -135,6 +136,9 @@ class DesktopRuntime:
         elif action == 'hide':
             if self.tray:
                 self.window.hide()
+                # WinForms Hide() can leave WebView2's document.visibilityState
+                # at "visible". The matching _show() calls desktopNavigate.
+                self.window.run_js('window.desktopHidden?.()')
             else:
                 self.window.minimize()
         elif action in ('show', 'settings', 'dorm'):
@@ -231,9 +235,11 @@ def preview_server(port):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path == '/api/state':
+            url = urlsplit(self.path)
+            if url.path == '/api/state':
+                log_type = parse_qs(url.query, keep_blank_values=True).get('log', ['all'])[0]
                 with lock:
-                    return self._json(bridge.snapshot())
+                    return self._json(bridge.snapshot(log_type))
             if self.path == '/api/simulation-map':
                 with lock:
                     return self._json(bridge.simulation_map())

@@ -27,6 +27,16 @@ def check_cancel(cancel):
         raise CheckinError('cancelled', '登录已取消')
 
 
+def _on_login_callback(page):
+    """The application has returned from sign-in and may still be loading its session."""
+    try:
+        url = urlsplit(page.url)
+        return (url.scheme == 'https' and url.hostname == 'of.swu.edu.cn'
+                and url.fragment.split('?')[0] == '/casLogin')
+    except Exception:  # The page may have closed during navigation.
+        return False
+
+
 def open_login_page(page, cancel, authenticated=None):
     def navigate(url, stage):
         check_cancel(cancel)
@@ -41,15 +51,7 @@ def open_login_page(page, cancel, authenticated=None):
             raise CheckinError(state, f'{stage}返回 HTTP {response.status}，请稍后重试或手动登录')
 
     def awaiting_exchange():
-        # page.url 解析不出来（页面正在被销毁 / 已关闭）时一律当作「还没收尾」：
-        # 一个解析失败不该把整条登录流程打断。
-        try:
-            url = urlsplit(page.url)
-            landed = (url.scheme == 'https' and url.hostname == 'of.swu.edu.cn'
-                      and url.fragment.split('?')[0] == '/casLogin')
-        except Exception:  # noqa: BLE001
-            landed = False
-        return bool((authenticated and authenticated()) or landed)
+        return bool((authenticated and authenticated()) or _on_login_callback(page))
 
     # ★ 已经在收尾落点（应用页）或 token 已到手时**不要再导航**：每一次多余的导航
     # 都可能把正在走的跳转打断 —— 「第一次登录成功后页面被跳走」就是这么来的。
@@ -627,7 +629,8 @@ def login(store, api, cancel, timeout=300, *, interactive=True, idm_credentials=
             # 后果是整条链死掉：验证码取不到（`captcha_http_400`），认证成功后的授权跳转
             # `idm.swu.edu.cn/am/oauth2/authorize` 也被 400，界面就停在那一页不动，
             # 用户看到「既没成功也没失败地卡住」。清干净后重走一遍即恢复正常。
-            if cookies and not token:
+            # 回调页加载和会话确认是异步的，等待期间保留浏览器会话。
+            if cookies and not token and not _on_login_callback(page):
                 log('旧会话未接上：清空学校 cookie，改用干净会话重走链路')
                 try:
                     context.clear_cookies()
@@ -653,7 +656,7 @@ def login(store, api, cancel, timeout=300, *, interactive=True, idm_credentials=
                 open_login_page(page, cancel, authenticated=lambda: bool(token))
                 enter_idm_login(page, cancel)
 
-            if credentials is not None and not token:
+            if credentials is not None and not token and not _on_login_callback(page):
                 try:
                     import idm_login  # noqa: PLC0415
 

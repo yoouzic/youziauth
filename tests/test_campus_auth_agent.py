@@ -1,3 +1,4 @@
+import datetime as dt
 import logging
 import tempfile
 import sys
@@ -1072,6 +1073,48 @@ class LoginBlockTests(AgentLoopTests):
         self.assertEqual(result.snapshot.state, "waiting_for_network")
         self.assertIn("没有返回", result.snapshot.detail)
 
+    def test_long_backoff_refreshes_the_snapshot_without_repeating_network_work(self):
+        from desktop_bridge import agent_snapshot_is_stale
+
+        probe = FakeProbe([NetworkObservation(False, True)])
+        auth = FakeAuthenticator([AuthAttempt(AttemptKind.LOGIN_UNVERIFIED, "会话未确认")])
+        agent = self.make_agent(probe, auth)
+        for _ in range(5):
+            result = agent.run_cycle()
+        self.assertEqual(result.next_delay, 300)
+        agent._publish_update(auto_update.UpdateStatus(state='installed', detail='reboot required'))
+        elapsed = 0
+        start = dt.datetime.fromisoformat(agent.snapshot.updated_at)
+
+        def now():
+            return start + dt.timedelta(seconds=elapsed)
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            self.assertFalse(agent_snapshot_is_stale(read_snapshot(self.snapshot_path), 60, now()))
+            return False
+
+        with patch.object(campus_auth_agent.time, 'monotonic', side_effect=lambda: elapsed), \
+                patch.object(agent._wake_event, 'wait', side_effect=wait), \
+                patch.object(agent, '_now', side_effect=lambda: now().isoformat()) as clock:
+            agent._wait_for_next_cycle(threading.Event(), result.next_delay)
+            self.assertEqual(elapsed, 300)
+            self.assertEqual(clock.call_count, 3)
+            written = read_snapshot(self.snapshot_path)
+            self.assertTrue(agent_snapshot_is_stale(written, 60, now() + dt.timedelta(minutes=4)))
+            self.assertEqual(written.incident_id, result.snapshot.incident_id)
+            self.assertEqual(written.state, 'auth_failed')
+            self.assertEqual(written.update['detail'], 'reboot required')
+            self.assertEqual((probe.calls, auth.calls), (5, 5))
+            agent._wait_for_next_cycle(threading.Event(), self.config.check_interval_seconds)
+            self.assertEqual(clock.call_count, 3)
+
+    def test_incomplete_previous_snapshot_cannot_prevent_startup(self):
+        self.snapshot_path.write_text('{}', encoding='utf-8')
+        agent = self.make_agent(FakeProbe([]), FakeAuthenticator([]))
+        self.assertEqual(read_snapshot(self.snapshot_path), agent.snapshot)
+
     def test_the_liveness_sentinel_dumps_and_exits_after_the_heartbeat_stops(self):
         exits = []
         agent = self.make_agent(
@@ -1625,6 +1668,77 @@ class UplinkProbeFalsePositiveTests(unittest.TestCase):
         self.assertEqual(verifier.calls, 1)
         self.assertEqual(authenticator.calls, 1)
         self.assertEqual(result.snapshot.state, "online_campus")
+
+    def test_whitelisted_uplink_keeps_a_refusal_cooldown_until_session_recovery(self):
+        missing = campus_auth.AuthStatus.UNAUTHENTICATED
+        verifier = FakeSessionVerifier([
+            missing, missing, campus_auth.AuthStatus.UNKNOWN, missing,
+            campus_auth.AuthStatus.AUTHENTICATED, missing,
+        ])
+        authenticator = FakeAuthenticator([
+            AuthAttempt(AttemptKind.REJECTED, "认证服务暂时拒绝"),
+            AuthAttempt(AttemptKind.LOGIN_SUCCEEDED, "认证成功"),
+        ])
+        agent = self.make_agent(NetworkObservation(True, False, False), authenticator, verifier)
+
+        with self.assertLogs(agent.logger, level="INFO") as captured:
+            results = [agent.run_cycle() for _ in range(4)]
+
+        self.assertEqual(authenticator.calls, 1)
+        self.assertEqual(sum("authenticating anyway" in line for line in captured.output), 1)
+        self.assertEqual(results[-1].snapshot.detail, "认证服务暂时拒绝")
+        self.assertIn("会话有效", agent.run_cycle().snapshot.detail)
+        self.assertEqual(agent.run_cycle().snapshot.state, "online_campus")
+        self.assertEqual(authenticator.calls, 2)
+
+    def test_a_live_portal_session_does_not_unblock_rejected_credentials(self):
+        missing = campus_auth.AuthStatus.UNAUTHENTICATED
+        verifier = FakeSessionVerifier([missing, campus_auth.AuthStatus.AUTHENTICATED, missing])
+        authenticator = FakeAuthenticator([
+            AuthAttempt(AttemptKind.REJECTED, "账号或密码错误"),
+            AuthAttempt(AttemptKind.LOGIN_SUCCEEDED, "认证成功"),
+        ])
+        agent = self.make_agent(NetworkObservation(True, False, False), authenticator, verifier)
+
+        results = [agent.run_cycle() for _ in range(3)]
+
+        self.assertEqual(results[-1].snapshot.detail, "账号或密码错误")
+        self.assertEqual(authenticator.calls, 1)
+        self.assertEqual(agent.retry_now().state, "online_campus")
+        self.assertEqual(authenticator.force_flags, [False, True])
+
+    def test_whitelisted_uplink_preserves_transient_backoff(self):
+        missing = campus_auth.AuthStatus.UNAUTHENTICATED
+        verifier = FakeSessionVerifier([
+            missing, campus_auth.AuthStatus.UNKNOWN, missing, missing,
+            campus_auth.AuthStatus.AUTHENTICATED, missing,
+        ])
+        authenticator = FakeAuthenticator([AuthAttempt(AttemptKind.TRANSIENT_ERROR, "timeout")])
+        agent = self.make_agent(NetworkObservation(True, False, False), authenticator, verifier)
+
+        results = [agent.run_cycle() for _ in range(6)]
+
+        self.assertEqual(authenticator.calls, 4)
+        self.assertEqual([results[i].next_delay for i in (0, 2, 3, 5)], [5, 15, 60, 5])
+        self.assertEqual(results[3].snapshot.state, "auth_failed")
+        self.assertTrue(results[3].notification_required)
+
+    def test_whitelisted_uplink_keeps_one_unverified_incident_across_an_unknown_status(self):
+        missing = campus_auth.AuthStatus.UNAUTHENTICATED
+        verifier = FakeSessionVerifier([missing] * 5 + [
+            campus_auth.AuthStatus.UNKNOWN, missing, campus_auth.AuthStatus.AUTHENTICATED, missing,
+        ])
+        authenticator = FakeAuthenticator([AuthAttempt(AttemptKind.LOGIN_UNVERIFIED, "未生效")])
+        agent = self.make_agent(NetworkObservation(True, False, False), authenticator, verifier)
+
+        results = [agent.run_cycle() for _ in range(9)]
+
+        self.assertEqual([r.next_delay for r in results[:5]], [60, 120, 300, 300, 300])
+        self.assertEqual([i for i, r in enumerate(results) if r.notification_required], [4])
+        self.assertTrue(results[4].snapshot.incident_id)
+        self.assertEqual(results[4].snapshot.incident_id, results[6].snapshot.incident_id)
+        self.assertEqual(results[8].next_delay, 60)
+        self.assertEqual(results[8].snapshot.state, "waiting_for_network")
 
     def test_a_broken_browsing_path_with_a_live_session_still_blames_the_proxy(self):
         verifier = FakeSessionVerifier([campus_auth.AuthStatus.AUTHENTICATED])
