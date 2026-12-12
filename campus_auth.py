@@ -13,14 +13,15 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 
-from auth_runtime import AuthAttempt, AttemptKind
+from auth_runtime import AuthAttempt, AttemptKind, RetryPolicy
 
 
 DEFAULT_PORTAL_URL = "http://222.198.127.170"
@@ -917,7 +918,8 @@ def held_session_attempt(
 
 
 def attempt_authentication(
-    client: CampusAuthClient, logger: logging.Logger, force_login: bool = False
+    client: CampusAuthClient, logger: logging.Logger, force_login: bool = False,
+    *, allow_login: Optional[Callable[[AuthStatus], bool]] = None,
 ) -> AuthAttempt:
     try:
         if not force_login:
@@ -927,6 +929,8 @@ def attempt_authentication(
                 return AuthAttempt(
                     AttemptKind.ALREADY_ONLINE, ALREADY_AUTHENTICATED_DETAIL
                 )
+            if allow_login is not None and not allow_login(status):
+                return AuthAttempt(AttemptKind.TRANSIENT_ERROR, "等待确认校园网状态")
         else:
             # Only skips the cached-status shortcut. Deliberately does NOT log the
             # session out first: measured against the live portal, logout tears
@@ -995,10 +999,95 @@ def run_once(client: CampusAuthClient, logger: logging.Logger) -> bool:
     return attempt.kind in (AttemptKind.ALREADY_ONLINE, AttemptKind.LOGIN_SUCCEEDED)
 
 
-def run_forever(client: CampusAuthClient, logger: logging.Logger) -> None:
-    while True:
-        run_once(client, logger)
-        time.sleep(client.config.check_interval_seconds)
+def _local_check(client, logger, probe, reconnected, interrupted) -> Optional[AuthAttempt]:
+    """None means the new network is not ready for a portal check yet."""
+    # Ordinary timer checks keep their existing portal-only path. A newly joined
+    # network may be a hotspot, so check browsing before contacting the portal.
+    require_verdict = False
+    if reconnected:
+        try:
+            config = dataclasses.replace(
+                client.config, request_timeout_seconds=min(2, client.config.request_timeout_seconds)
+            )
+            network = probe.observe(config)
+        except Exception:
+            logger.warning("network probe failed after reconnect")
+            return None
+        if network.internet_ok and network.proxy_path_ok:
+            return AuthAttempt(AttemptKind.ALREADY_ONLINE, "互联网连接正常，无需重新认证")
+        if not network.internet_ok and not network.portal_reachable:
+            return None
+        # A whitelisted endpoint alone cannot prove the session is valid or expired.
+        require_verdict = network.internet_ok
+
+    if interrupted():
+        return None
+    return attempt_authentication(
+        client, logger,
+        allow_login=lambda status: not interrupted() and (
+            not require_verdict or status is AuthStatus.UNAUTHENTICATED
+        ),
+    )
+
+
+def run_local_monitor(
+    client: CampusAuthClient, logger: logging.Logger,
+    stop: threading.Event, wake: threading.Event, *,
+    report: Optional[Callable[[bool, str], None]] = None,
+    next_delay: Optional[Callable[[bool, int, int], int]] = None,
+    reload_config: Optional[Callable[[], AuthConfig]] = None,
+) -> bool:
+    """Run checks serially. Return False if a permanent refusal stopped the monitor."""
+    from network_probe import NetworkProbe
+    from network_reconnect import watch_reconnect
+
+    def interrupted():
+        return stop.is_set() or wake.is_set()
+
+    probe = NetworkProbe()
+    failures = 0
+    reconnect_retry = None
+    with watch_reconnect(wake):
+        while not stop.is_set():
+            if wake.is_set():
+                wake.clear()
+                if stop.is_set():
+                    break
+                logger.info("network connection changed; checking connectivity now")
+                reconnect_retry = 0
+            attempt = _local_check(client, logger, probe, reconnect_retry is not None, interrupted)
+            # Never discard a refusal even if a new link arrived during a login.
+            if attempt and attempt.kind is AttemptKind.REJECTED and is_permanent_refusal(attempt.message):
+                message = "后台检测已停止，请检查账号、密码或设备注册后重新开启"
+                logger.error(message)
+                if report:
+                    report(False, message)
+                return False
+            if not interrupted():
+                interval = client.config.check_interval_seconds
+                if attempt is None:
+                    # Wi-Fi may be associated before DHCP has assigned an address.
+                    # Retry only reachability, never a rejected login, at this cadence.
+                    delay = RetryPolicy(interval).delay(reconnect_retry)
+                    reconnect_retry += 1
+                    ok, message = False, f"等待网络或校园网门户，{delay} 秒后重新检测"
+                else:
+                    reconnect_retry = None
+                    ok = attempt.kind in (AttemptKind.ALREADY_ONLINE, AttemptKind.LOGIN_SUCCEEDED)
+                    message = "网络连接正常" if ok else "认证未成功，请检查账号与网络"
+                    delay = next_delay(ok, interval, failures) if next_delay else interval
+                    failures = 0 if ok else failures + 1
+                if report:
+                    report(ok, message)
+                if not stop.is_set():
+                    wake.wait(delay)
+            if reload_config and not stop.is_set():
+                client = CampusAuthClient(reload_config(), logger)
+    return True
+
+
+def run_forever(client: CampusAuthClient, logger: logging.Logger) -> bool:
+    return run_local_monitor(client, logger, threading.Event(), threading.Event())
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1037,8 +1126,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.once:
         return 0 if run_once(client, logger) else 1
 
-    run_forever(client, logger)
-    return 0
+    return 0 if run_forever(client, logger) else 1
 
 
 if __name__ == "__main__":

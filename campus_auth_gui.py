@@ -559,6 +559,16 @@ def next_monitor_delay(
     return regular_interval_seconds
 
 
+def monitor_network(config, stop, wake, report, *, startup_mode=False, reload_config=None, verbose=True):
+    """Use the same local monitor for the desktop, legacy Tk and web front ends."""
+    logger = campus_auth.configure_logging(config.log_file, verbose=verbose)
+    return campus_auth.run_local_monitor(
+        campus_auth.CampusAuthClient(config, logger), logger, stop, wake,
+        report=report, reload_config=reload_config,
+        next_delay=lambda ok, interval, attempt: next_monitor_delay(ok, interval, attempt, startup_mode),
+    )
+
+
 class CampusAuthGui:
     def __init__(
         self,
@@ -574,7 +584,11 @@ class CampusAuthGui:
         self.config_path = ensure_user_config(config_path)
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.stop_event = threading.Event()
+        self.network_wake = threading.Event()
+        self._quitting = threading.Event()
+        self._monitor_refused = False
         self.worker: Optional[threading.Thread] = None
+        self._once_worker: Optional[threading.Thread] = None
         self.tray_icon: Optional[windows_tray.WindowsTrayIcon] = None
         self.tray_status = windows_tray.TrayStatus.STOPPED
         self.tray_detail = "就绪"
@@ -645,11 +659,11 @@ class CampusAuthGui:
         )
 
         def serve() -> None:
-            while not self.stop_event.is_set():
+            while not self._quitting.is_set():
                 try:
                     server.serve_once()
                 except Exception as exc:  # noqa: BLE001 - tray must survive one IPC error.
-                    if not self.stop_event.is_set():
+                    if not self._quitting.is_set():
                         self.events.put(("status", (f"托盘命令通道异常：{exc}", windows_tray.TrayStatus.ERROR)))
 
         threading.Thread(target=serve, name="youziauth-ui-ipc", daemon=True).start()
@@ -1033,12 +1047,17 @@ class CampusAuthGui:
             log_file=current.log_file,
         )
 
+    def _network_busy(self) -> bool:
+        return any(worker and worker.is_alive() for worker in (self.worker, self._once_worker))
+
     def save_settings(self) -> bool:
         try:
             settings = self._current_settings()
-            save_gui_settings(self.config_path, settings)
             requested_startup = bool(self.startup_var.get())
             current_startup = is_startup_enabled()
+            if requested_startup != current_startup and self._network_busy():
+                raise RuntimeError("请先停止本地后台检测并等待当前检测完成，再更改开机自启动。")
+            save_gui_settings(self.config_path, settings)
             if requested_startup != current_startup:
                 set_startup_enabled(requested_startup)
             self.startup_enabled = requested_startup
@@ -1059,6 +1078,9 @@ class CampusAuthGui:
             self._set_status("正在请求系统代理重新认证...", windows_tray.TrayStatus.CHECKING)
             self._send_agent_command("retry")
             return
+        if self._network_busy():
+            self._set_status("校园网检测正在运行，请等待完成或先停止后台检测。")
+            return
         try:
             settings = self._current_settings()
             config = build_auth_config(self.config_path, settings)
@@ -1068,12 +1090,12 @@ class CampusAuthGui:
             return
 
         self._set_status("正在检测...", windows_tray.TrayStatus.CHECKING)
-        thread = threading.Thread(
+        self._once_worker = threading.Thread(
             target=self._run_once_worker,
             args=(config,),
             daemon=True,
         )
-        thread.start()
+        self._once_worker.start()
 
     def start_monitor(self) -> bool:
         if self.agent_mode:
@@ -1088,8 +1110,13 @@ class CampusAuthGui:
             return True
         if self.worker and self.worker.is_alive():
             return True
+        if self._once_worker and self._once_worker.is_alive():
+            self._set_status("请等待本次检测完成后再开启后台检测。")
+            return False
         if not self.save_settings():
             return False
+        if self.agent_mode:  # Saving may have enabled and notified the SYSTEM agent.
+            return True
         try:
             config = build_auth_config(self.config_path)
         except Exception as exc:  # noqa: BLE001 - GUI should report validation errors.
@@ -1098,6 +1125,8 @@ class CampusAuthGui:
             return False
 
         self.stop_event.clear()
+        self.network_wake.clear()
+        self._monitor_refused = False
         self.worker = threading.Thread(
             target=self._monitor_worker,
             args=(config,),
@@ -1114,6 +1143,7 @@ class CampusAuthGui:
             self._set_status("后台服务由开机自启动管理；如需停用，请取消开机自启动并保存。")
             return
         self.stop_event.set()
+        self.network_wake.set()
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self._set_status("正在停止后台检测...", windows_tray.TrayStatus.STOPPED)
@@ -1133,30 +1163,22 @@ class CampusAuthGui:
 
     def _monitor_worker(self, config: campus_auth.AuthConfig) -> None:
         self.events.put(("status", ("后台检测运行中", windows_tray.TrayStatus.CHECKING)))
-        attempt_index = 0
-        while not self.stop_event.is_set():
-            ok = self._run_auth_once(config)
-            self.events.put(
-                (
-                    "status",
-                    (
-                        "后台检测：正常" if ok else "后台检测：登录失败",
-                        windows_tray.TrayStatus.ONLINE if ok else windows_tray.TrayStatus.OFFLINE,
-                    ),
-                )
-            )
+
+        def report(ok, message):
+            status = windows_tray.TrayStatus.ONLINE if ok else windows_tray.TrayStatus.OFFLINE
+            self.events.put(("status", (message, status)))
             self.events.put(("log", "refresh"))
-            delay = next_monitor_delay(
-                success=ok,
-                regular_interval_seconds=config.check_interval_seconds,
-                attempt_index=attempt_index,
-                startup_mode=self.startup_mode,
+
+        try:
+            self._monitor_refused = not monitor_network(
+                config, self.stop_event, self.network_wake, report, startup_mode=self.startup_mode,
             )
-            attempt_index = 0 if ok else attempt_index + 1
-            if self.stop_event.wait(delay):
-                break
-        self.events.put(("status", ("后台检测已停止", windows_tray.TrayStatus.STOPPED)))
-        self.events.put(("monitor_stopped", ""))
+            if not self._monitor_refused:
+                self.events.put(("status", ("后台检测已停止", windows_tray.TrayStatus.STOPPED)))
+        except Exception:
+            self.events.put(("status", ("网络检测未完成，请检查设置后重试", windows_tray.TrayStatus.ERROR)))
+        finally:
+            self.events.put(("monitor_stopped", ""))
 
     def _run_auth_once(self, config: campus_auth.AuthConfig) -> bool:
         logger = campus_auth.configure_logging(config.log_file, verbose=True)
@@ -1271,15 +1293,17 @@ class CampusAuthGui:
             self._send_agent_command("suppress-notifications-for-boot")
 
     def hide_to_tray(self) -> None:
-        if not self.agent_mode and not (self.worker and self.worker.is_alive()):
+        if not self.agent_mode and not self._monitor_refused and not (self.worker and self.worker.is_alive()):
             if not self.start_monitor():
                 return
         if self._ensure_tray_icon():
             self.root.withdraw()
-            self._set_status("已隐藏到托盘，后台检测继续运行")
+            if not self._monitor_refused:
+                self._set_status("已隐藏到托盘，后台检测继续运行")
         else:
             self.root.iconify()
-            self._set_status("托盘不可用，已最小化到任务栏")
+            if not self._monitor_refused:
+                self._set_status("托盘不可用，已最小化到任务栏")
 
     def show_main_window(self) -> None:
         self.root.deiconify()
@@ -1295,7 +1319,9 @@ class CampusAuthGui:
             self.dorm_controller.close()
         if getattr(self, "dorm_accounts", None) is not None:
             self.dorm_accounts.close()
+        self._quitting.set()
         self.stop_event.set()
+        self.network_wake.set()
         if self.tray_icon is not None:
             self.tray_icon.stop()
             self.tray_icon = None

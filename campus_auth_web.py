@@ -18,6 +18,7 @@ from campus_auth_gui import (
     GuiSettings,
     build_auth_config,
     load_gui_settings,
+    monitor_network,
     resolve_log_path,
     save_gui_settings,
     tail_log,
@@ -274,6 +275,7 @@ def render_page() -> str:
 
     function setMonitoring(isMonitoring) {
       startButton.disabled = isMonitoring;
+      document.querySelector("#runOnce").disabled = isMonitoring;
       stopButton.disabled = !isMonitoring;
     }
 
@@ -358,6 +360,7 @@ class WebAppState:
     monitoring: bool = False
     worker: Optional[threading.Thread] = None
     stop_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    network_wake: threading.Event = dataclasses.field(default_factory=threading.Event)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
     def settings_payload(self) -> dict[str, Any]:
@@ -388,36 +391,32 @@ class WebAppState:
         return {"ok": True, "text": tail_log(log_path, DEFAULT_LOG_LINES)}
 
     def run_once_async(self) -> dict[str, Any]:
-        config = build_auth_config(self.config_path)
-        with self.lock:
-            self.status = "正在检测..."
-        thread = threading.Thread(target=self._run_once_worker, args=(config,), daemon=True)
-        thread.start()
-        return self.settings_payload()
+        return self._start(monitor=False)
 
     def start_monitor(self) -> dict[str, Any]:
-        with self.lock:
-            if self.monitoring:
-                already_running = True
-            else:
-                already_running = False
-        if already_running:
-            return self.settings_payload()
+        return self._start(monitor=True)
 
-        config = build_auth_config(self.config_path)
+    def _start(self, *, monitor: bool) -> dict[str, Any]:
+        # ThreadingHTTPServer can receive start, stop and run-once concurrently.
+        # Never clear the stop flag until the previous worker has actually exited.
         with self.lock:
-            self.status = "后台检测已启动"
-            self.monitoring = True
-            self.stop_event.clear()
-        self.worker = threading.Thread(target=self._monitor_worker, args=(config,), daemon=True)
-        self.worker.start()
+            if self.worker is None or not self.worker.is_alive():
+                config = build_auth_config(self.config_path)
+                self.status = "后台检测已启动" if monitor else "正在检测..."
+                self.monitoring = monitor
+                self.stop_event.clear()
+                self.network_wake.clear()
+                target = self._monitor_worker if monitor else self._run_once_worker
+                self.worker = threading.Thread(target=target, args=(config,), daemon=True)
+                self.worker.start()
         return self.settings_payload()
 
     def stop_monitor(self) -> dict[str, Any]:
-        self.stop_event.set()
         with self.lock:
-            self.monitoring = False
-            self.status = "后台检测已停止"
+            if self.monitoring:
+                self.stop_event.set()
+                self.network_wake.set()
+                self.status = "正在停止后台检测..."
         return self.settings_payload()
 
     def _run_once_worker(self, config: campus_auth.AuthConfig) -> None:
@@ -426,16 +425,18 @@ class WebAppState:
             self.status = "检测完成：已认证或登录成功" if ok else "检测完成：登录失败"
 
     def _monitor_worker(self, config: campus_auth.AuthConfig) -> None:
-        while not self.stop_event.is_set():
-            ok = self._run_auth_once(config)
+        def report(ok, message):
             with self.lock:
-                self.status = "后台检测：正常" if ok else "后台检测：登录失败"
-            if self.stop_event.wait(config.check_interval_seconds):
-                break
-        with self.lock:
-            self.monitoring = False
-            if self.status not in ("后台检测已停止",):
-                self.status = "后台检测已停止"
+                self.status = message
+
+        try:
+            if monitor_network(config, self.stop_event, self.network_wake, report):
+                report(False, "后台检测已停止")
+        except Exception:
+            report(False, "网络检测未完成，请检查设置后重试")
+        finally:
+            with self.lock:
+                self.monitoring = False
 
     def _run_auth_once(self, config: campus_auth.AuthConfig) -> bool:
         try:

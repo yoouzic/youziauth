@@ -148,6 +148,7 @@ const LOG_ROUTINE_LINE = /^\d{2}:\d{2}\s+(?:后台检查正常|例行检测：�
 const LPTIYU_ROUTINE_LINE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\s+\[(?:ok|idle)\]\s+(?:凭证可用|尚未开始今天的跑步)/;
 function netLabel(message){
   let m;
+  if(message==='network connection changed; checking connectivity now')return '网络连接已变化，正在重新检测';
   // 心跳：句尾的「)」容忍缺失，日志被写了一半时也认得出。
   if(/^uplink is up; background check running \(every \d+s\)?$/.test(message)) return '后台检查正常';
   if((m = /^current auth status: (\S+)$/.exec(message))){

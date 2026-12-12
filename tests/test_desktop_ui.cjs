@@ -2126,6 +2126,11 @@ async function networkRecords(network){
   return h;
 }
 
+test('a reconnect log describes a check without claiming a login',async()=>{
+  const h=await networkRecords('2026-10-12 10:23:45 INFO network connection changed; checking connectivity now');
+  assert.match(h.el('log-output').textContent,/10:23  网络连接已变化，正在重新检测$/);
+});
+
 test('network records say what changed, in one line per run',async()=>{
   const h=await networkRecords(NET_HISTORY);
   assert.equal(h.el('log-output').textContent,[

@@ -370,6 +370,7 @@ class DesktopBridge(LocationProbe):
         self._mutation = threading.Lock()
         self._network_gate = threading.Lock()
         self._stop = threading.Event()
+        self._network_wake = threading.Event()
         self._closed = threading.Event()
         self._worker = None
         self._monitoring = False
@@ -952,16 +953,18 @@ class DesktopBridge(LocationProbe):
                 self._network_gate.release()
                 raise
             self._stop.clear()
+            self._network_wake.clear()
             self._monitoring = action == 'network_start'
             self._state, self._message = 'checking', '正在检测校园网连接…'
             self._worker = threading.Thread(target=self._network_work,
                                             args=(config, self._monitoring), daemon=True)
             self._worker.start()
-            return '已开始后台检测' if self._monitoring else '正在检测，请稍候'
+            return '已开始后台检测' if action == 'network_start' else '正在检测，请稍候'
         if action == 'network_stop':
             if self._agent:
                 raise RuntimeError('后台服务由开机自启动管理；如需关闭，请取消开机自启动并保存。')
             self._stop.set()
+            self._network_wake.set()
             return '正在停止，当前网络请求结束后生效'
         if action in ('dorm_login', 'dorm_query', 'dorm_submit', 'dorm_logout'):
             if not self._dorm.start(action.removeprefix('dorm_')):
@@ -1378,22 +1381,23 @@ class DesktopBridge(LocationProbe):
         return '已开始检查更新；发现新版本会自动安装，无需再确认。'
 
     def _network_work(self, config, monitor):
-        attempt = 0
+        def report(ok, message):
+            with self._lock:
+                self._state = 'online' if ok else 'offline'
+                self._message = message
+                self._checked = dt.datetime.now().strftime('%H:%M:%S')
+
         try:
-            while not self._closed.is_set():
+            if monitor:
+                gui.monitor_network(
+                    config, self._stop, self._network_wake, report,
+                    startup_mode=self._startup_mode, verbose=False,
+                    reload_config=lambda: gui.build_auth_config(self._config),
+                )
+            elif not self._closed.is_set():
                 logger = campus_auth.configure_logging(config.log_file, verbose=False)
                 ok = campus_auth.run_once(campus_auth.CampusAuthClient(config, logger), logger)
-                with self._lock:
-                    self._state = 'online' if ok else 'offline'
-                    self._message = '网络连接正常' if ok else '认证未成功，请检查账号与网络'
-                    self._checked = dt.datetime.now().strftime('%H:%M:%S')
-                if not monitor:
-                    break
-                delay = gui.next_monitor_delay(ok, config.check_interval_seconds, attempt, self._startup_mode)
-                attempt = 0 if ok else attempt + 1
-                if self._stop.wait(delay):
-                    break
-                config = gui.build_auth_config(self._config)
+                report(ok, '网络连接正常' if ok else '认证未成功，请检查账号与网络')
         except Exception:
             with self._lock:
                 self._state, self._message = 'error', '网络检测未完成，请检查设置后重试'
@@ -1501,6 +1505,7 @@ class DesktopBridge(LocationProbe):
     def _close(self):
         self._closed.set()
         self._stop.set()
+        self._network_wake.set()
         self._updates.close()
         try:
             lptiyu = self._lptiyu

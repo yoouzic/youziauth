@@ -28,6 +28,7 @@ from agent_ipc import AgentCommand, NamedPipeServer, RuntimeSnapshot, read_snaps
 from app_update import read_current_version
 from auth_runtime import AgentState, AuthAttempt, AttemptKind, RetryPolicy
 from network_probe import NetworkObservation, NetworkProbe
+from network_reconnect import watch_reconnect
 from windows_credentials import CredentialError, CredentialStore, machine_config_path, program_data_root
 
 
@@ -119,6 +120,10 @@ class AuthDeadlineExceeded(RuntimeError):
         self.waited_seconds = waited_seconds
 
 
+class _NetworkChanged(Exception):
+    """The read-only probe belongs to a link that has since changed."""
+
+
 @dataclasses.dataclass(frozen=True)
 class CycleResult:
     snapshot: RuntimeSnapshot
@@ -189,6 +194,7 @@ class Agent:
         liveness_timeout_seconds: Optional[float] = None,
         liveness_check_seconds: float = LIVENESS_CHECK_SECONDS,
         exit_hook: Optional[Callable[[int], None]] = None,
+        network_changed: Optional[threading.Event] = None,
     ):
         self.config_loader = config_loader
         self.config = config_loader()
@@ -208,6 +214,8 @@ class Agent:
         self._pending_lock = threading.Lock()
         # 主循环等下一轮时用的事件：手动指令把它 set 起来就能立刻插一轮。
         self._wake_event = threading.Event()
+        self._network_changed = network_changed if network_changed is not None else threading.Event()
+        self._awaiting_recovery = False
         self._pending_force_login = False
         # 探测线程与巡检共用的运行状态：_cycle_started_at 只由主循环写，
         # 巡检线程只读；None 表示当前没有周期在跑。
@@ -399,7 +407,7 @@ class Agent:
             int(deadline),
         )
 
-    def _observe_with_deadline(self) -> NetworkObservation:
+    def _observe_with_deadline(self) -> tuple[NetworkObservation, Optional[campus_auth.AuthStatus]]:
         """在墙钟死线内拿一次网络观测，超时抛 ``ProbeDeadlineExceeded``。
 
         urllib 的 ``timeout`` 只管 socket 读写，管不了 ``getaddrinfo``/DNS 解析：
@@ -408,10 +416,18 @@ class Agent:
         只能数着数量放弃它。
         """
         outcome: dict[str, object] = {}
+        discarded = threading.Event()
+        config = self.config
 
         def work() -> None:
             try:
-                outcome["observation"] = self.probe.observe(self.config)
+                observation = self.probe.observe(config)
+                outcome["observation"] = observation
+                # The session lookup is read-only, too. A stuck lookup on the old
+                # link must not hold up checking a newly connected network.
+                if (observation.internet_ok and not observation.proxy_path_ok
+                        and not discarded.is_set() and not self._network_changed.is_set()):
+                    outcome["session"] = self._verify_session()
             except BaseException as exc:  # noqa: BLE001 - 交给调用线程重抛，行为与同步探测一致
                 outcome["error"] = exc
 
@@ -432,17 +448,29 @@ class Agent:
             target=work, name="youziauth-agent-probe", daemon=True
         )
         worker.start()
-        worker.join(deadline)
+        # Abandon only read-only work. Never start a parallel login or lose a
+        # password refusal from a request that has already gone to the portal.
+        end = self._last_probe_started_at + deadline
+        while worker.is_alive() and not self._network_changed.is_set():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(min(remaining, 0.2))
         if worker.is_alive():
+            discarded.set()
             with self._probe_lock:
                 self._probe_threads.append(worker)
+            if self._network_changed.is_set():
+                raise _NetworkChanged
             self._log_probe_timeout(deadline, at_cap=False)
             raise ProbeDeadlineExceeded(deadline)
+        if self._network_changed.is_set():
+            raise _NetworkChanged
         if "error" in outcome:
             raise outcome["error"]  # type: ignore[misc]
         if "observation" not in outcome:
             raise RuntimeError("network probe returned no observation")
-        return outcome["observation"]  # type: ignore[return-value]
+        return outcome["observation"], outcome.get("session")  # type: ignore[return-value]
 
     def _heartbeat(self) -> None:
         """主循环存活心跳。只是一个 float：不拿锁，存活哨兵只读它。"""
@@ -530,7 +558,18 @@ class Agent:
         self._cycle_started_at = time.monotonic()
         self._heartbeat()
         try:
+            if self._network_changed.is_set():
+                self._network_changed.clear()
+                self.network_attempt_index = 0
+                self._awaiting_recovery = True
+                self.logger.info("network connection changed; checking connectivity now")
+                self._publish(AgentState.WAITING_FOR_NETWORK, "网络连接已变化，正在重新检测…",
+                              incident_id=self.snapshot.incident_id)
             return self._run_cycle(force_login)
+        except _NetworkChanged:
+            if force_login:
+                self._set_pending_force_login()
+            return CycleResult(self._current_snapshot(), 0, False)
         finally:
             self._cycle_started_at = None
             self._heartbeat()
@@ -541,7 +580,9 @@ class Agent:
                                      "请先在校园网页面保存账号和密码。")
             return CycleResult(snapshot, self.config.check_interval_seconds, False)
         try:
-            observation: NetworkObservation = self._observe_with_deadline()
+            observation, session = self._observe_with_deadline()
+        except _NetworkChanged:
+            raise
         except ProbeDeadlineExceeded as timeout:
             # 「不知道」也是一种必须说出来的状态：仍然报等待网络，但把「还在等」写进
             # 详情，界面就不会把一条旧状态当成当前状态。
@@ -559,12 +600,8 @@ class Agent:
             self.network_attempt_index += 1
             return CycleResult(snapshot, delay, False)
 
-        if observation.internet_ok:
-            self.network_attempt_index = 0
-            previous = self.snapshot.state
-            return self._run_online_cycle(observation, force_login, previous)
-
-        if not observation.portal_reachable:
+        if not observation.internet_ok and not observation.portal_reachable:
+            self._awaiting_recovery = True
             snapshot = self._publish(AgentState.WAITING_FOR_NETWORK, "等待网络或校园网门户")
             delay = self.retry_policy.delay(self.network_attempt_index)
             self.network_attempt_index += 1
@@ -574,10 +611,29 @@ class Agent:
             )
             return CycleResult(snapshot, delay, False)
 
+        # A link notification may precede DHCP. Wait for a real route or portal
+        # response before lifting a temporary refusal. A lone whitelisted HTTP
+        # response, a timeout, or a failed probe is not evidence of recovery.
+        if self._awaiting_recovery and (
+            observation.portal_reachable or observation.proxy_path_ok
+            or session in (campus_auth.AuthStatus.AUTHENTICATED, campus_auth.AuthStatus.UNAUTHENTICATED)
+        ):
+            self._awaiting_recovery = False
+            if not self.login_block_requires_action:
+                self.automatic_login_blocked = False
+                self.login_block_detail = ""
+                self.transient_failures = 0
+                self._stalled_logged_at = None
+
+        if observation.internet_ok:
+            self.network_attempt_index = 0
+            return self._run_online_cycle(observation, force_login, self.snapshot.state, session)
+
         return self._authenticate(observation, force_login)
 
     def _run_online_cycle(
-        self, observation: NetworkObservation, force_login: bool, previous_state: str
+        self, observation: NetworkObservation, force_login: bool, previous_state: str,
+        status: Optional[campus_auth.AuthStatus],
     ) -> CycleResult:
         """Uplink reaches the Internet; decide whether the campus session still needs work.
 
@@ -592,7 +648,6 @@ class Agent:
         会话不可能还停在未认证 —— 只有它不通时才去问门户这个权威（死代理和未认证门户
         在那里长得一模一样）。手动重试在两种情况下都要给出可见的答案。
         """
-        status = self._verify_session() if not observation.proxy_path_ok else None
         # 探测域名被放行、门户未答复，都不能证明认证已恢复。等正常浏览或
         # 门户确认会话后再清理退避状态，否则每轮都会当成第一次失败。
         if observation.proxy_path_ok or status is campus_auth.AuthStatus.AUTHENTICATED:
@@ -649,6 +704,8 @@ class Agent:
         self, observation: NetworkObservation, force_login: bool
     ) -> CycleResult:
         """Run one authentication attempt and report what the portal said."""
+        if self._network_changed.is_set():
+            raise _NetworkChanged
         self.network_attempt_index = 0
         if self.automatic_login_blocked and not force_login:
             if self.login_block_requires_action:
@@ -1241,6 +1298,10 @@ class Agent:
         self._start_liveness_sentinel(stop_event)
         # 更新器没启用就先把原因写进快照：不必等到「有更新要检查」才让用户知道。
         self._publish_disabled_reason()
+        with watch_reconnect(self._wake_event, changed=self._network_changed):
+            self._run_monitor(stop_event)
+
+    def _run_monitor(self, stop_event: threading.Event) -> None:
         delay = 0.0
         while not stop_event.is_set():
             try:
@@ -1253,6 +1314,9 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001 - never let an update stop the agent
                         self.logger.error("periodic update check failed: %s", type(exc).__name__)
                 # 手动指令只留下「下一轮要强制登录」这个标记，真正的一轮在这里跑。
+                self._wake_event.clear()
+                if stop_event.is_set():
+                    break
                 force_login = self._take_pending_force_login()
                 result = self.run_cycle(force_login=force_login)
                 delay = result.next_delay
@@ -1439,14 +1503,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     updater, update_reason = build_updater(snapshot_path.parent, args.allowed_user_sid)
     if update_reason:
         logger.warning("automatic update disabled: %s", update_reason)
+    network_changed = threading.Event()
     agent = Agent(
         config_loader=lambda: dataclasses.replace(load_config(args.config), log_file=config.log_file),
         probe=NetworkProbe(),
+        network_changed=network_changed,
         authenticator=lambda loaded, active_logger, force_login=False: (
             campus_auth.attempt_authentication(
                 campus_auth.CampusAuthClient(loaded, active_logger),
                 active_logger,
                 force_login=force_login,
+                allow_login=lambda _status: not network_changed.is_set(),
             )
         ),
         session_verifier=portal_session_status,
