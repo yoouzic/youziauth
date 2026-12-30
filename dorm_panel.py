@@ -8,10 +8,11 @@ import queue
 import threading
 import time
 
-from dorm_api import SwuApi
 from dorm_checkin import CheckinError, Engine, Result, Settings, Store, now, parse_time
+from ehall_api import EhallApi
+from ehall_login import login
 from dorm_location import locate
-from dorm_login import LOGIN_GATE, login, school_cookies
+from dorm_login import LOGIN_GATE, school_cookies
 
 # 每天最多自动续期登录几次。超过就停手，等人工登录。
 #
@@ -29,8 +30,10 @@ class DormController:
     def __init__(self, store=None, engine=None, idm_store=None, login_gate=None,
                  stagger_seconds=0, login_budget=None):
         self.store = store or Store()
-        self.api = SwuApi()
+        self.api = EhallApi(self.store)
         self.engine = engine or Engine(self.store, self.api, self._locate)
+        if isinstance(self.api, EhallApi):
+            self.api.cancel = self.engine.cancel
         # 本账号的统一认证凭据存储。多账号下由 DormAccounts 注入「该账号自己的」存储；
         # 没有注入时退回全局默认目录（旧工具、自检与测试用）。
         self.idm_store = idm_store

@@ -120,6 +120,10 @@ class Task:
     # like the address: the map picker centres on it and draws the acceptance radius.
     latitude: str = ''
     longitude: str = ''
+    # The ehall form may publish several acceptable points in BD09; each item is
+    # (location code, place name, BD09 latitude, BD09 longitude, radius in metres).
+    # Legacy forms leave this empty and use the single GCJ02 point above.
+    points: tuple = ()
 
     @property
     def key(self):

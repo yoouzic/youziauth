@@ -16,7 +16,8 @@ def run(output, online_login=False):
         from dorm_checkin import Store
         from dorm_panel import DormController, DormPanel
         from playwright.sync_api import sync_playwright
-        from dorm_login import enter_idm_login, owned_browser, open_login_page
+        from dorm_login import enter_idm_login, owned_browser
+        from ehall_login import _open_service
         with tempfile.TemporaryDirectory(prefix='youziauth-selftest-') as directory:
             store = Store(Path(directory))
             store.save_token('offline-selftest-only')
@@ -38,7 +39,7 @@ def run(output, online_login=False):
                     if online_login:
                         result['scope'] = 'school login page navigation only; no credentials or submission'
                         page = context.pages[0]
-                        open_login_page(page, threading.Event())
+                        _open_service(page, threading.Event())
                         # open_login_page 只到 CAS「推荐登录」选择页；
                         # 账号密码表单在 idm.swu.edu.cn，必须再点「统一认证登录」
                         # 才出现 #loginName（按钮文字画在图里，只能用 onclick 定位）。

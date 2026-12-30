@@ -27,6 +27,58 @@ def check_cancel(cancel):
         raise CheckinError('cancelled', '登录已取消')
 
 
+UAAAP_AUTHORIZE_PATH = '/cas/oauth2.0/authorize'
+
+
+def repair_uaaap_authorize(url):
+    """修掉 uaaap 授权地址里那个多余的 `:443`；不需要修就返回 ''。
+
+    ★ 2026-12-02 的现场（实测，见 .scratch/probe/probe_repaired_chain.py）
+    ---------------------------------------------------------------
+    `of.swu.edu.cn/cas/oauth/login/SWU_CAS2_FEDERAL` 会把浏览器 302 到：
+
+        uaaap.swu.edu.cn/cas/oauth2.0/authorize?...&redirect_uri=
+            https%3A%2F%2Fof.swu.edu.cn%3A443%2Fcas%2Foauth%2Fcallback%2FSWU_CAS2_FEDERAL
+
+    uaaap 的 service 注册表里记的是**不带端口**的同一条回调，精确匹配失败，于是
+    直接回一张「未认证授权的服务」错误页 —— 这就是「卡在登录阶段」的真正原因。
+
+    实测对照（同一个 state、同一个 client_id）：
+        redirect_uri 带 :443  → HTTP 200 + 「未认证授权的服务」
+        redirect_uri 不带端口 → HTTP 302 → uaaap 登录页（正常）
+
+    所以这里只做一件事：把 `redirect_uri` 的默认端口 443 去掉，其余参数
+    （`state` / `client_id` / `scope`）**原样保留** —— state 是 of.swu 刚发下来
+    并记在它自己会话里的，换掉就白跑。学校修好配置后这个函数自然变成空操作。
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ''
+    if not (parts.scheme == 'https' and parts.hostname == 'uaaap.swu.edu.cn'
+            and (parts.path or '').rstrip('/') == UAAAP_AUTHORIZE_PATH):
+        return ''
+    from urllib.parse import parse_qs, urlencode  # noqa: PLC0415
+
+    query = parse_qs(parts.query, keep_blank_values=True)
+    original = (query.get('redirect_uri') or [''])[0]
+    if not original:
+        return ''
+    try:
+        callback = urlsplit(original)
+        if callback.port != 443:
+            return ''
+        cleaned = urlunsplit((callback.scheme, callback.hostname or '', callback.path,
+                              callback.query, callback.fragment))
+    except ValueError:
+        return ''
+    if not cleaned or cleaned == original:
+        return ''
+    query['redirect_uri'] = [cleaned]
+    repaired = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, doseq=True), parts.fragment))
+    return repaired if repaired != url else ''
+
+
 def _on_login_callback(page):
     """The application has returned from sign-in and may still be loading its session."""
     try:
@@ -60,7 +112,34 @@ def open_login_page(page, cancel, authenticated=None):
     navigate(INIT_URL, '学校登录初始页')
     if awaiting_exchange():
         return
-    navigate(LOGIN_URL, '联邦认证中转页')
+    # ★ 2026-12-02：`of.swu.edu.cn/cas/login` 现在**自己**就是账号密码表单页，
+    # 但实测它的「账号登录」对本校学生一律回 401「账号或密码错误」（真实浏览器、
+    # 正确密码同样如此），学号入口「学工号登录」又因为没配租户被隐藏。
+    # 也就是说这张新表单目前只有教职工账号能用，学生走不通。
+    #
+    # 所以仍然继续走联邦中转：uaaap 那条路只是被回跳地址里多出来的 `:443` 挡着
+    # （见 repair_uaaap_authorize），修掉之后就是正常的统一认证登录页。
+    # 新表单的识别与填表实现保留在 of_cas_login.py —— 学校把学号入口配好后
+    # enter_idm_login / 静默登录会自然用上它，不需要再改这里。
+    #
+    # ★ 纠偏必须在**浏览器真正跳到那个端点之前**做：先让浏览器撞一次
+    # 「未认证授权的服务」错误页、之后再导航到改好的地址，会被站点动态防护
+    # 判成异常并回 HTTP 400（实测两次）。所以这里先用同一会话取一次 302 的
+    # Location（不惊醒浏览器），把回跳地址修好，再让浏览器直接落到登录页。
+    location = ''
+    try:
+        hop = page.request.get(LOGIN_URL, max_redirects=0, timeout=30000)
+        location = hop.headers.get('location', '')
+    except Exception:  # noqa: BLE001
+        location = ''
+    if not isinstance(location, str):
+        location = ''
+    repaired = repair_uaaap_authorize(location)
+    if repaired:
+        navigate(repaired, '统一认证登录页')
+    else:
+        # 拿不到 302（老版本 Playwright / 站点直连登录页）就走原来的导航
+        navigate(LOGIN_URL, '联邦认证中转页')
     if awaiting_exchange():
         return
     # 落点说明：`navigate(LOGIN_URL)` 会**自动重定向**到统一认证 CAS 页
@@ -188,6 +267,15 @@ def enter_idm_login(page, cancel, timeout=15.0):
 
     返回 True 表示已停在 IDM 表单页；False 表示当前不是 CAS 选择页（无从点起）。
     """
+    # 新版登录页（`of.swu.edu.cn/cas/login`）本身就是账号密码表单，不需要再点
+    # 「统一认证登录」—— 这里直接认它，否则静默登录会一直判「不在表单页」。
+    try:
+        import of_cas_login  # noqa: PLC0415
+
+        if of_cas_login.on_of_cas_form(page):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
     try:
         stage = page.evaluate(JS_PROBE_LOGIN_STAGE)
     except Exception:
@@ -359,7 +447,8 @@ def extract_token(response):
 
 
 def school_cookies(cookies):
-    domains = {'swu.edu.cn', 'of.swu.edu.cn', 'uaaap.swu.edu.cn', 'idm.swu.edu.cn'}
+    domains = {'swu.edu.cn', 'of.swu.edu.cn', 'uaaap.swu.edu.cn', 'idm.swu.edu.cn',
+               'ehallxgdt.swu.edu.cn'}
     current = time.time()
     return [cookie for cookie in cookies
             if cookie.get('domain', '').lstrip('.') in domains
@@ -523,7 +612,7 @@ def form_in_use(page):
     """
     try:
         return page.evaluate(
-            "() => ['loginName', 'password', 'validateCode'].some("
+            "() => ['loginName', 'loginPassword', 'password', 'validateCode'].some("
             "id => ((document.getElementById(id) || {}).value || '').length > 0)") is True
     except Exception:  # noqa: BLE001
         return False
@@ -659,25 +748,54 @@ def login(store, api, cancel, timeout=300, *, interactive=True, idm_credentials=
             if credentials is not None and not token and not _on_login_callback(page):
                 try:
                     import idm_login  # noqa: PLC0415
+                    import of_cas_login  # noqa: PLC0415
 
-                    # 先点「统一认证登录」，把 CAS 选择页推进到 IDM 账号密码表单页。
-                    # 没有这一步，on_idm_login_page 永远不成立，静默登录形同虚设
-                    # （实测：落点一直在 uaaap 的 CAS 选择页，从未到达 idm.swu.edu.cn）。
-                    enter_idm_login(page, cancel)
-                    silent = idm_login.attempt_silent_login(
-                        page, credentials.username, credentials.password,
-                        cancel=cancel, fresh_session=fresh_session, log=log,
-                    )
+                    silent = None
+                    via_browser = False
+                    # ★ 优先走新版登录页（2026-12-02）：`of.swu.edu.cn/cas/login`
+                    # 就是账号密码表单，用浏览器填表 + 真点击，与真人操作一致。
+                    # 密码的 RSA 加密、casFlowToken 回填都由页面 JS 完成，不做纯 HTTP 提交
+                    # （这条链路没有 idm 那层会拦 POST 的 WAF，实测浏览器提交能正常拿到 302）。
+                    if of_cas_login.on_of_cas_form(page, wait_ms=8000):
+                        outcome = of_cas_login.submit_credentials(
+                            page, credentials.username, credentials.password,
+                            cancel=cancel, log=log,
+                        )
+                        silent = idm_login.SilentResult(
+                            ok=outcome.ok,
+                            reason='authenticated' if outcome.ok else outcome.reason,
+                            accepted_by='browser' if outcome.ok else '',
+                        )
+                        via_browser = outcome.ok
+                        if not outcome.ok:
+                            log(f'新版登录页未通过：{outcome.reason}'
+                                f'{("：" + outcome.message) if outcome.message else ""}'
+                                '；不再自动重登')
+                    else:
+                        # 旧链路（oaap 联邦 → idm 表单）。学校若回滚，这条路仍然可用。
+                        # 先点「统一认证登录」，把 CAS 选择页推进到 IDM 账号密码表单页。
+                        # 没有这一步，on_idm_login_page 永远不成立，静默登录形同虚设
+                        # （实测：落点一直在 uaaap 的 CAS 选择页，从未到达 idm.swu.edu.cn）。
+                        enter_idm_login(page, cancel)
+                        silent = idm_login.attempt_silent_login(
+                            page, credentials.username, credentials.password,
+                            cancel=cancel, fresh_session=fresh_session, log=log,
+                        )
                     check_cancel(cancel)
                     silent_result = silent
                     if silent.ok:
-                        # 认证已通过：把纯 HTTP 会话拿到的 cookie 灌回浏览器，并
-                        # **顺着服务端给的下一跳**走完 SSO 收尾（token 由 capture 捕获）。
-                        log(f'静默登录通过：判据={silent.accepted_by or "header"}，'
-                            f'下一跳={"有" if silent.resume_url else "无"}')
-                        adopt_idm_cookies(context, silent.cookies)
-                        continue_login(page, cancel, silent.resume_url,
-                                       authenticated=lambda: bool(token))
+                        if via_browser:
+                            # 浏览器已经在服务端给的跳转里了：**不要**再灌 cookie / 重新导航，
+                            # 那会把刚被接受的这次登录打断（正是「登录成功页面又被跳走」的老毛病）。
+                            log('新版登录页通过：浏览器自行走完 SSO 收尾（token 由 capture 捕获）')
+                        else:
+                            # 认证已通过：把纯 HTTP 会话拿到的 cookie 灌回浏览器，并
+                            # **顺着服务端给的下一跳**走完 SSO 收尾（token 由 capture 捕获）。
+                            log(f'静默登录通过：判据={silent.accepted_by or "header"}，'
+                                f'下一跳={"有" if silent.resume_url else "无"}')
+                            adopt_idm_cookies(context, silent.cookies)
+                            continue_login(page, cancel, silent.resume_url,
+                                           authenticated=lambda: bool(token))
                     elif silent.reason == 'unconfirmed':
                         # ★ 服务端**可能已经认证成功**，只是没拿到判据（响应头缺失 /
                         # 响应丢失 / 落点不认识）。这里绝不再登一次：先把会话接上、

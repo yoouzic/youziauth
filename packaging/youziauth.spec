@@ -33,6 +33,9 @@ gui_analysis = Analysis(
                    # 由 idm_login 在函数内 import，同样需要显式声明。
                    # dorm_accounts 由 CampusAuthGui 在函数内 import（账号档案目录 + 账号清单）。
                    "captcha_ocr", "idm_login", "idm_http", "idm_credentials", "dorm_accounts",
+                   # 2026-12-29 学工平台查寝打卡适配：登录与移动接口适配器虽由
+                   # dorm_panel 顶层导入，显式声明可避免后续重构漏进安装包。
+                   "ehall_api", "ehall_login",
                    # 乐跑模块：desktop_bridge 首次访问控制器时才 import lptiyu_panel，
                    # 协议核心整包都是延迟导入，必须显式声明才会进包。
                    "lptiyu", "lptiyu.spec", "lptiyu.cipher", "lptiyu.tls", "lptiyu.wire",

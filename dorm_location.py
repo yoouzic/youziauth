@@ -1,7 +1,8 @@
 """Acquire real Windows location; reject stale/low-accuracy positions.
 
-Windows produces WGS84. The mobile form uses offset map coordinates (GCJ02).
-Conversion is approximate; the school verify endpoint remains authoritative.
+Windows produces WGS84. The 2026 legacy form uses offset map coordinates (GCJ02);
+the replacement ehall check-in form publishes and accepts Baidu coordinates (BD09).
+Conversion is approximate; the school endpoint remains authoritative.
 
 A replayed sample is reported like a fresh fix: same provider, same fields, and a small bounded
 drift, because identical coordinates repeated night after night are easy to spot in history.
@@ -100,6 +101,25 @@ def gcj02_to_wgs84(lat, lng):
         guess_lat += lat - forward_lat
         guess_lng += lng - forward_lng
     return guess_lat, guess_lng
+
+
+BD09_X_PI = math.pi * 3000.0 / 180.0
+
+
+def gcj02_to_bd09(lat, lng):
+    """Convert GCJ02 to the BD09 (Baidu) coordinates the ehall check-in form uses."""
+    x, y = lng, lat
+    z = math.sqrt(x * x + y * y) + 0.00002 * math.sin(y * BD09_X_PI)
+    theta = math.atan2(y, x) + 0.000003 * math.cos(x * BD09_X_PI)
+    return z * math.sin(theta) + 0.006, z * math.cos(theta) + 0.0065
+
+
+def bd09_to_gcj02(lat, lng):
+    """Convert BD09 back to GCJ02, used only to draw the published point on our WGS84 map."""
+    x, y = lng - 0.0065, lat - 0.006
+    z = math.sqrt(x * x + y * y) - 0.00002 * math.sin(y * BD09_X_PI)
+    theta = math.atan2(y, x) - 0.000003 * math.cos(x * BD09_X_PI)
+    return z * math.sin(theta), z * math.cos(theta)
 
 
 def distance_metres(lat1, lng1, lat2, lng2):
