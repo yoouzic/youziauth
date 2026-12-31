@@ -1,5 +1,7 @@
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,8 +73,11 @@ class LoginFailureClassificationTests(unittest.TestCase):
         self.browser = FakeBrowser()
 
     def run_login(self, *, entered, on_idm):
-        with patch('playwright.sync_api.sync_playwright',
-                   return_value=_ContextManager(object())), \
+        playwright = types.ModuleType('playwright')
+        sync_api = types.ModuleType('playwright.sync_api')
+        sync_api.sync_playwright = lambda: _ContextManager(object())
+        playwright.sync_api = sync_api
+        with patch.dict(sys.modules, {'playwright': playwright, 'playwright.sync_api': sync_api}), \
              patch.object(ehall_login.dorm_login, 'owned_browser',
                           return_value=_ContextManager(self.browser)), \
              patch.object(ehall_login.dorm_login, 'disguise_headless', return_value=False), \
