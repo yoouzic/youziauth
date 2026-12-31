@@ -195,7 +195,16 @@ def login(store, api, cancel, timeout=300, *, interactive=True, idm_credentials=
                                 except Exception:
                                     pass
                     elif not interactive:
-                        raise CheckinError('login_required', '未能进入统一认证登录页，请重试')
+                        try:
+                            where = page.url.split('?', 1)[0]
+                        except Exception:
+                            where = ''
+                        log('未能进入统一认证登录页'
+                            + (f'（{where[:120]}）' if where else '')
+                            + '：按网络或认证页加载失败处理，不扣自动登录次数')
+                        raise CheckinError(
+                            'network_error',
+                            '未能进入统一认证登录页，可能是网络或认证页面加载失败，稍后自动重试')
 
                 if not student:
                     if not interactive:

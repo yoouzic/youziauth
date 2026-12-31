@@ -44,12 +44,13 @@ class LoginRenewalBreaker(unittest.TestCase):
             return_value=Result('login_required', '登录已失效，请重新登录'))
         self.renewals = []
 
-    def renew(self, action='automatic', failure='network_error'):
+    def renew(self, action='automatic', failure='login_required'):
         """跑一次并绕开 300 秒节流；返回本次是否真的发起了自动续期登录。
 
-        替身模拟**瞬时失败**（2026-09-24 那次连续 2.5 小时的 TLS 失败）：登录没成功，
-        所以会话 cookie 还在，下一拍仍可再试 —— 这正是「每账号每天最多 3 次」要挡住的循环。
-        `failure=None` 表示这次登录成功（会换上新的会话）。
+        替身模拟**学校侧的登录拒绝**：登录没成功，所以会话 cookie 还在，
+        下一拍仍可再试 —— 这正是「每账号每天最多 3 次」要挡住的循环。
+        `failure=None` 表示这次登录成功（会换上新的会话）；`network_error` 表示
+        请求没有真正到达学校认证页，不应该消耗自动登录额度。
         """
         self.controller._renew_at = 0.0
 
@@ -73,6 +74,20 @@ class LoginRenewalBreaker(unittest.TestCase):
                          '超过上限后不得再自动续期登录')
         self.assertEqual(result.state, 'login_required')
         self.assertIn('已停止自动重试', result.message)
+
+    def test_network_failures_do_not_consume_the_renewal_quota(self):
+        for _ in range(dorm_panel.MAX_DAILY_LOGIN_RENEWALS + 3):
+            result = self.renew(failure='network_error')
+        self.assertEqual(len(self.renewals), dorm_panel.MAX_DAILY_LOGIN_RENEWALS + 3,
+                         '网络失败不应触发自动登录熔断')
+        self.assertEqual(self.store.daily_attempts('2026-09-25', 'login_renewal'), 0)
+        self.assertEqual(result.state, 'network_error')
+        self.assertTrue(result.retry_soon)
+        self.assertEqual(self.controller._renew_at, 0.0)
+
+    def test_school_rejection_consumes_the_quota(self):
+        self.renew(failure='login_required')
+        self.assertEqual(self.store.daily_attempts('2026-09-25', 'login_renewal'), 1)
 
     def test_manual_login_is_never_capped(self):
         """人工点「登录 / 重新登录」不受熔断限制。"""

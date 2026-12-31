@@ -8,7 +8,8 @@ import queue
 import threading
 import time
 
-from dorm_checkin import CheckinError, Engine, Result, Settings, Store, now, parse_time
+from dorm_checkin import (CheckinError, Engine, Result, Settings, Store, TRANSIENT_RETRY_SECONDS,
+                          now, parse_time)
 from ehall_api import EhallApi
 from ehall_login import login
 from dorm_location import locate
@@ -24,6 +25,12 @@ from dorm_login import LOGIN_GATE, school_cookies
 # 这是**每个账号**的上限；多账号还有两层：dorm_login.LoginGate（同时只跑一条登录链路）
 # 与 dorm_accounts.MachineLoginBudget（整机每天的自动登录总数）。
 MAX_DAILY_LOGIN_RENEWALS = 3
+
+# Login failures before the school actually received a credential submission
+# must not consume the automatic-login allowance.  A network outage should
+# recover by continuing to retry; only a school-side refusal should consume the
+# allowance and eventually pause.  ``cancelled`` is the same: nothing was sent.
+UNCHARGED_LOGIN_FAILURES = frozenset({'network_error', 'cancelled'})
 
 
 class DormController:
@@ -193,20 +200,31 @@ class DormController:
             cancelled = self._cancelled_renewal(result)
             if cancelled is not None:
                 return cancelled
-            if automatic and self.login_budget is not None:
-                self.login_budget.spend(today)
-            try:
-                self.store.bump_daily_attempts(today, 'login_renewal')
-            except Exception:  # noqa: BLE001
-                pass                  # 记不上也照常尝试，只是上限保护会失效一次
             try:
                 login(self.store, self.api, self.engine.cancel, interactive=False,
                       idm_store=self.idm_store)
+                # The credential request reached the school (or succeeded).
+                self._spend_login_attempt(today, automatic)
             except CheckinError as exc:
                 cancelled = self._cancelled_renewal(result)
                 if cancelled is not None:
                     return cancelled
-                result = Result(exc.state, str(exc), result.task, now().isoformat(timespec='seconds'))
+                if exc.state in UNCHARGED_LOGIN_FAILURES:
+                    if exc.state == 'network_error':
+                        # Do not wait for the next 5-minute round after a
+                        # transport failure: the network may be back sooner.
+                        self._renew_at = 0.0
+                        self.engine.next_tick = time.monotonic() + TRANSIENT_RETRY_SECONDS
+                    result = Result(
+                        exc.state, str(exc), result.task, now().isoformat(timespec='seconds'),
+                        detail=exc.detail, retry_soon=exc.state == 'network_error')
+                else:
+                    # The school answered (or a local credential step failed).
+                    # Count it so repeated school refusals cannot become a loop.
+                    self._spend_login_attempt(today, automatic)
+                    result = Result(
+                        exc.state, str(exc), result.task, now().isoformat(timespec='seconds'),
+                        detail=exc.detail)
                 self.store.record(result)
                 return result
         finally:
@@ -243,6 +261,15 @@ class DormController:
         except Exception:  # noqa: BLE001 - 写不进记录也不能影响这一拍的结论
             pass
         return skipped
+
+    def _spend_login_attempt(self, today, automatic):
+        """Charge one real school-facing login attempt to the safety limits."""
+        if automatic and self.login_budget is not None:
+            self.login_budget.spend(today)
+        try:
+            self.store.bump_daily_attempts(today, 'login_renewal')
+        except Exception:  # noqa: BLE001 - counter damage must not break login
+            pass
 
     def _unattended_login_blocker(self):
         """无人值守登录这条路走不走得通；走不通就返回一句「该让人做什么」的原因。

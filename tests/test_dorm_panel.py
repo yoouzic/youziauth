@@ -445,6 +445,33 @@ class SchedulingConstraintTests(unittest.TestCase):
             controller._run('automatic')
         budget.spend.assert_called_once_with('2026-10-04')
 
+    def test_a_transport_failure_does_not_spend_the_machine_budget(self):
+        self.store.save_settings(Settings(enabled=True, start='21:00', end='23:15'))
+        budget = Mock()
+        budget.check.return_value = ''
+        controller = self.build(login_budget=budget)
+        self.engine.tick.return_value = Result('login_required', '请先登录统一身份认证')
+        with patch('dorm_panel.login',
+                   side_effect=CheckinError('network_error', '网络暂时不可用')):
+            result = controller._run('automatic')
+        budget.spend.assert_not_called()
+        self.assertEqual(self.store.daily_attempts('2026-10-04', 'login_renewal'), 0)
+        self.assertEqual(result.state, 'network_error')
+        self.assertTrue(result.retry_soon)
+        self.assertEqual(controller._renew_at, 0.0)
+
+    def test_a_school_refusal_does_spend_the_machine_budget(self):
+        self.store.save_settings(Settings(enabled=True, start='21:00', end='23:15'))
+        budget = Mock()
+        budget.check.return_value = ''
+        controller = self.build(login_budget=budget)
+        self.engine.tick.return_value = Result('login_required', '请先登录统一身份认证')
+        with patch('dorm_panel.login',
+                   side_effect=CheckinError('login_required', '用户名或密码错误')):
+            controller._run('automatic')
+        budget.spend.assert_called_once_with('2026-10-04')
+        self.assertEqual(self.store.daily_attempts('2026-10-04', 'login_renewal'), 1)
+
 
 class RenewalTests(unittest.TestCase):
     def setUp(self):
@@ -524,12 +551,21 @@ class RenewalTests(unittest.TestCase):
     def test_renewal_failure_is_cooled_down(self):
         def fail(*args, **kwargs):
             self.renewals += 1
-            raise CheckinError('network_error', '暂时离线')
+            raise CheckinError('login_required', '学校拒绝了这次登录')
         self.login.side_effect = fail
-        self.assertEqual(self.run_action('query').state, 'network_error')
+        self.assertEqual(self.run_action('query').state, 'login_required')
         self.assertEqual(self.run_action('query').state, 'login_required')
         self.assertEqual(self.renewals, 1)
         self.assertEqual(self.store.token(), 'old-token')
+
+    def test_network_failure_is_not_cooled_down(self):
+        def fail(*args, **kwargs):
+            self.renewals += 1
+            raise CheckinError('network_error', '暂时离线')
+        self.login.side_effect = fail
+        self.assertEqual(self.run_action('query').state, 'network_error')
+        self.assertEqual(self.run_action('query').state, 'network_error')
+        self.assertEqual(self.renewals, 2)
 
     def test_rejected_new_token_does_not_create_a_renewal_loop(self):
         self.api.user.side_effect = CheckinError('login_required', '仍需验证')
