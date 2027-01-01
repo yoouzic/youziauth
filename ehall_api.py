@@ -72,6 +72,24 @@ _JS_IDENTITY = """() => {
     return (params && params.userId) || window.userId || '';
 }"""
 
+_IDENTITY_PLACEHOLDERS = frozenset({'null', 'undefined', 'none', 'nan', '0'})
+
+
+def clean_identity(value):
+    """Return a usable student id, ignoring shell placeholder values.
+
+    The ehall page sometimes exposes the literal string "null" as ``userId``
+    while the authenticated app shell is still loading.  It is truthy in
+    JavaScript and used to be accepted as a student id, saving a session for
+    the bogus student "null".  Never treat a placeholder as an identity.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ''
+    text = str(value).strip()
+    if not text or text.lower() in _IDENTITY_PLACEHOLDERS:
+        return ''
+    return text
+
 
 def _as_float(value, label):
     try:
@@ -325,9 +343,9 @@ class EhallApi:
                 if host in LOGIN_HOSTS:
                     raise CheckinError('login_required', '学校登录已失效，请重新登录')
                 if host == APP_HOST:
-                    identity = page.evaluate(_JS_IDENTITY)
+                    identity = clean_identity(page.evaluate(_JS_IDENTITY))
                     if identity:
-                        return str(identity)
+                        return identity
                     if page.title() in ('400', '403', '412'):
                         raise CheckinError('error', '学校打卡页面拒绝访问，请稍后重试')
             except CheckinError:

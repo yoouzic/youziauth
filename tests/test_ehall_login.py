@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from dorm_checkin import CheckinError
+import ehall_api
 import ehall_login
 
 
@@ -16,6 +17,27 @@ class FakePage:
 
     def wait_for_timeout(self, milliseconds):
         pass
+
+    def is_closed(self):
+        return False
+
+    def title(self):
+        return ''
+
+
+class IdentityPage(FakePage):
+    url = 'https://ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu/*default/index.do'
+
+    def __init__(self, identities):
+        self._identities = iter(identities)
+        self._last = ''
+
+    def evaluate(self, script):
+        try:
+            self._last = next(self._identities)
+        except StopIteration:
+            pass
+        return self._last
 
 
 class FakeContext:
@@ -102,6 +124,26 @@ class LoginFailureClassificationTests(unittest.TestCase):
                 self.run_login(entered=True, on_idm=True)
         self.assertEqual(caught.exception.state, 'login_required')
         self.assertTrue(self.store.cleared)
+
+
+class IdentityPlaceholderTests(unittest.TestCase):
+    def test_placeholder_strings_are_not_student_ids(self):
+        for value in ('null', ' NULL ', 'undefined', 'none', 'nan', '0', '', None, 0, False):
+            self.assertEqual(ehall_api.clean_identity(value), '', repr(value))
+        self.assertEqual(ehall_api.clean_identity('222025321102107'), '222025321102107')
+        self.assertEqual(ehall_api.clean_identity(222025321102107), '222025321102107')
+
+    def test_login_waits_past_the_null_placeholder(self):
+        page = IdentityPage(['null', '222025321102107'])
+        self.assertEqual(ehall_login._identity(page), '')
+        page = IdentityPage(['null', '222025321102107'])
+        self.assertEqual(
+            ehall_login._wait_for_app(page, threading.Event(), 2.0), '222025321102107')
+
+    def test_api_wait_ignores_the_null_placeholder(self):
+        page = IdentityPage(['null', '222025321102107'])
+        self.assertEqual(
+            ehall_api.EhallApi()._await_app(page, threading.Event()), '222025321102107')
 
 
 if __name__ == '__main__':

@@ -114,6 +114,14 @@ Windows 原始 WGS84 -> GCJ02（validate_position）
 这样，网络故障恢复后可以自动继续打卡；学校明确拒绝时才按设计停下来，避免反复提交
 凭据撞上学校的锁定策略。
 
+## 登录身份校验
+
+学工平台页面在会话尚未稳定时，可能把 `window.pageMeta.params.userId` 暴露为字符串
+`"null"`（或 `undefined`）。它在 JavaScript 里为真，但不能当作学号。`ehall_login` 与
+`EhallApi` 共用的 `clean_identity()` 会忽略 `null`、`undefined`、`none`、`nan`、`0`
+等占位值并继续等待真实学号；保存会话前还会再次校验，无法确认时按网络错误重试，不再写出
+`ehall-session-v1:null` 这类无效会话。
+
 ## 使用提示
 
 - 升级后旧的 fighter 登录态不能复用，需要点一次「登录 / 重新登录」；保存过统一认证

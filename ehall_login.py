@@ -21,7 +21,7 @@ import time
 from urllib.parse import urlsplit
 
 from dorm_checkin import CheckinError
-from ehall_api import APP_HOST, APP_URL, TOKEN_PREFIX
+from ehall_api import APP_HOST, APP_URL, TOKEN_PREFIX, clean_identity
 import dorm_login
 import idm_login
 
@@ -38,7 +38,7 @@ def _identity(page):
         )
     except Exception:
         return ''
-    return str(value or '')
+    return clean_identity(value)
 
 
 def _host_kind(page):
@@ -219,6 +219,10 @@ def login(store, api, cancel, timeout=300, *, interactive=True, idm_credentials=
             # incomplete JSESSIONID and make the very next API call look logged out.
             page.wait_for_timeout(2000)
             student = _identity(page) or student
+            student = clean_identity(student)
+            if not student:
+                raise CheckinError(
+                    'network_error', '未能确认学工平台登录身份，请稍后重试')
             token = TOKEN_PREFIX + student
             current_cookies = dorm_login.school_cookies(context.cookies())
             if not current_cookies:
